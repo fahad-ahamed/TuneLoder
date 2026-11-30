@@ -4,6 +4,9 @@ import {
   getSpotifyEntity,
   matchOnYouTube,
   mapPool,
+  cachedMatch,
+  storeMatch,
+  flushMatchCache,
   type SpotifyEntity,
   type SpotifyMetaTrack,
   type YtMatch,
@@ -58,12 +61,18 @@ export async function POST(req: NextRequest) {
     return true;
   });
 
-  // match each Spotify song to a YouTube upload (fixed pool, honest failures)
+  // match each Spotify song to a YouTube upload (fixed pool, honest failures).
+  // Cache first: a song seen in the last 14 days (any chat/request) returns
+  // instantly — only cache misses spawn a real ytsearch.
   const matched: { meta: SpotifyMetaTrack; match: YtMatch | null }[] = await mapPool(unique, MATCH_POOL, async (t) => {
     const query = `${t.author} ${t.title} audio`.replace(/\s+/g, " ").trim();
+    const hit = cachedMatch(query);
+    if (hit) return { meta: t, match: { videoId: hit, title: t.title } };
     const m = await matchOnYouTube(query);
+    storeMatch(query, m?.videoId ?? null);
     return { meta: t, match: m };
   });
+  flushMatchCache(); // best-effort — repeat requests must not re-search these
 
   const tracks = matched
     .filter((r) => r.match)

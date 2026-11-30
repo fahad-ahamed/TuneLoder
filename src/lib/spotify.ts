@@ -400,3 +400,70 @@ export async function mapPool<T, R>(items: T[], limit: number, fn: (item: T, ind
   await Promise.all(workers);
   return out;
 }
+
+/* ---------------- YouTube-match cache (cross-request, cross-chat) ---------- */
+
+// Every match is a real `ytsearch1:` spawn (~1-3 s); re-sending the same
+// playlist burned all of it again on every request — a 50-track list ran
+// ~25 s warm, which is how "engine unreachable: operation aborted" happened
+// on the bot's old 30 s window (2026-11-30). data/spotify-matches.json keeps
+// "author|title audio" → videoId for 14 days, so the same song (any chat,
+// any day) never pays for a second search.
+const MATCH_CACHE_FILE = path.join(DATA_DIR, "spotify-matches.json");
+const MATCH_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const MATCH_CACHE_MAX = 2000;
+
+type MatchCacheVal = { videoId: string; at: number };
+let matchCache: Map<string, MatchCacheVal> | null = null;
+let matchCacheDirty = false;
+
+function loadMatchCache(): Map<string, MatchCacheVal> {
+  if (matchCache) return matchCache;
+  matchCache = new Map();
+  try {
+    const j = JSON.parse(fs.readFileSync(MATCH_CACHE_FILE, "utf8")) as Record<string, MatchCacheVal>;
+    const now = Date.now();
+    for (const [k, v] of Object.entries(j ?? {})) {
+      if (v && typeof v.videoId === "string" && /^[a-zA-Z0-9_-]{11}$/.test(v.videoId)) {
+        const at = Number(v.at) || now;
+        if (now - at < MATCH_CACHE_TTL_MS) matchCache.set(k, { videoId: v.videoId, at });
+      }
+    }
+  } catch {
+    /* first run or unreadable file — start fresh */
+  }
+  return matchCache;
+}
+
+function persistMatchCache(): void {
+  if (!matchCacheDirty || !matchCache) return;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    // keep the newest entries only — the file must never grow unbounded
+    const entries = [...matchCache.entries()].sort((a, b) => b[1].at - a[1].at).slice(0, MATCH_CACHE_MAX);
+    const tmp = `${MATCH_CACHE_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(entries)), { mode: 0o600 });
+    fs.renameSync(tmp, MATCH_CACHE_FILE);
+    matchCacheDirty = false;
+  } catch {
+    /* cache write is best-effort — matching works without it */
+  }
+}
+
+/** cached videoId for this exact query, or null */
+export function cachedMatch(query: string): string | null {
+  return loadMatchCache().get(query)?.videoId ?? null;
+}
+
+/** remember a match; misses are NOT cached — a transient YouTube failure must retry */
+export function storeMatch(query: string, videoId: string | null): void {
+  if (!videoId) return;
+  const c = loadMatchCache();
+  c.set(query, { videoId, at: Date.now() });
+  matchCacheDirty = true;
+}
+
+/** flush pending cache writes (call once after a matching batch) */
+export function flushMatchCache(): void {
+  persistMatchCache();
+}

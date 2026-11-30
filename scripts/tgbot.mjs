@@ -339,7 +339,13 @@ export function realDeps(token) {
             };
       // route-aware timeout + one retry: a hung engine request must never wedge
       // the bot (fetch-audio legitimately runs minutes; everything else is fast)
-      const isLong = route.includes("fetch-audio");
+      // spotify-info is legitimately long too: every Spotify track is
+      // YouTube-matched inside the request (ytsearch spawns via a 6-wide pool)
+      // — a 50-track playlist ran ~25s warm on the 1GB VPS, so 100+ tracks or
+      // one slow YouTube round blew the old 30s cap and the user saw
+      // "engine unreachable: The operation was aborted due to timeout"
+      // (2026-11-30, Spotify link). Same class of long call as fetch-audio.
+      const isLong = route.includes("fetch-audio") || route.includes("spotify-info");
       // 660s > the engine's 600s per-run yt-dlp cap — one full slow run + its
       // response must still fit inside the bot's window
       const timeoutMs = isLong ? 660_000 : 30_000;
