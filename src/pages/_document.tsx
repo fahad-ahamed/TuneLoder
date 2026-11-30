@@ -24,12 +24,12 @@ export default function Document() {
   return (
     <Html lang="en" suppressHydrationWarning>
       <Head>
-        <title>TuneLoad — YouTube to MP3</title>
-        <meta name="description" content="Fast, clean YouTube to MP3 converter with full playlist support, all qualities up to 320kbps, and a premium no-ads experience." />
+        <title>TuneLoad — Save anything from anywhere</title>
+        <meta name="description" content="Paste a YouTube or Spotify link and get clean MP3s up to 320kbps - full playlists as one ZIP. No account, no ads." />
         <meta name="keywords" content="YouTube to MP3, MP3 downloader, playlist download, 320kbps, audio converter" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <meta property="og:title" content="TuneLoad — YouTube to MP3" />
-        <meta property="og:description" content="Fast, clean YouTube to MP3 converter with full playlist support and all qualities up to 320kbps." />
+        <meta property="og:title" content="TuneLoad — Save anything from anywhere" />
+        <meta property="og:description" content="Paste a YouTube or Spotify link and get clean MP3s up to 320kbps - full playlists as one ZIP. No account, no ads." />
         <meta property="og:type" content="website" />
         <meta name="theme-color" content="#09090b" />
         {/* PWA / add-to-home-screen — real brand icons + short app title.

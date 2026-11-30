@@ -1,5 +1,54 @@
 # TuneLoder — Cleanup Log
 
+## 2026-11-25 — YouTube datacenter-IP flag crisis + proxy escape hatch
+
+**সমস্যা**: রাতারাতি YouTube সার্ভারের IP (16.59.194.9) কে hard bot-flag করেছে —
+guest client → "Sign in to confirm you're not a bot" (HTTP 403), cookie session →
+player response-এ audio/video format খালি (শুধু storyboard), পুরনো জনপ্রিয় ভিডিওতেও
+একই। সব strategy (cookies-1/2, android/ios, tv, web_safari) ব্লকড → queue-র সব
+fetch-audio 300s পর fail। আমাদের কোডের দোষ না — গতকাল 12:14-এ innertube 403 প্রথম
+লক্ষণ, রাতে পূর্ণ ব্লক। বট-পাশের retry-লুপ ঠিকই কাজ করছিল (▶4 running)।
+
+**করা হলো**:
+- yt-dlp 2026.10.26 → 2026.11.23 (VPS system-wide, `--break-system-packages`) —
+  প্রয়োজনীয় হাইজিন, তবে এই ব্লক version-সমস্যা ছিল না।
+- **নতুন: `settings.proxyUrl`** — YouTube IP-flag এর escape hatch:
+  - `providers.ts` (ডাউনলোড) + `meta.ts` (playlist/resolve) — প্রতি run-এ fresh
+    পড়া হয় → admin-এ সেভ করলেই পরের ডাউনলোডে `--proxy` যোগ হয়, restart লাগে না।
+  - `/api/settings` route validation: খালি = বন্ধ; নাহলে http/https/socks4/socks5/h2
+    scheme বাধ্যতামূলক (ভুল scheme → 400, সাইলেন্ট ব্রেকেজ আটকাতে)।
+  - Admin panel-এ "Download proxy (ঐচ্ছিক)" ইনপুট + বাংলা গাইড (residential/mobile
+    proxy সুপারিশ, খারাপ proxy দিলে ডাউনলোড fail করবে, মুছলে আগের অবস্থা)।
+- Deploy + verify: build 05:12:54 → restart 05:13:36 ✓; admin session দিয়ে e2e —
+  invalid proxy 400 ✓, set 200 + roundtrip ✓, clear 200 ✓; gate রিসেট, বট retry-লুপ
+  স্বাভাবিক।
+
+**নোট**: cache খালি দেখানো স্বাভাবিক — `cleanup.ts` sweeper cache copy ৩ ঘণ্টা TTL-এ
+মুছে (AUDIO_CACHE_TTL_MIN env, default 180; cap 8GB)। গতকালের 82 track মেয়াদোত্তীর্ণ।
+Queue-র failed track গুলো run শেষে [🔁 Retry N failed] বাটনে এক ট্যাপে ফিরবে।
+
+**PO token infra (bgutil) — প্রস্তুত কিন্তু আজকের ব্লক ভাঙেনি**:
+- `bgutil-ytdlp-pot-provider` plugin (pip, system-wide) + token server (Brainicism
+  repo → `/home/ubuntu/pot-provider/server`, node v22 build) → systemd
+  `bgutil-pot.service` (enabled+active, port 4416, reboot-proof)।
+- yt-dlp নিজেই plugin লোড করে (engine-এ কোনো কোড-পরিবর্তন ছাড়াই) — token mint
+  সফল ("Generated IntegrityToken" → poToken ✓), কিন্তু YouTube এই IP-তে SABR-only /
+  empty-formats enforcement চালু রেখেছে: ১২ player client × ২ cookie set × PO token ±
+  × পুরনো/নতুন ভিডিও — **সব FAIL (storyboard-only)**। এটা IP-লেভেল enforcement;
+  সমাধান proxy / IP বদল / YouTube-এর flag তোলা পড়া। Infra রাখা হয়েছে — যেদিন flag
+  তুলবে বা proxy দিলে, PO token সেদিন থেকেই অতিরিক্ত protection হিসেবে স্বয়ংক্রিয়ভাবে
+  কাজ করবে।
+
+**শেষ রাউন্ড টেস্ট (সব FAIL — নিষ্পত্তিমূলক)**:
+- cookies-1 + PO token (server চালুর পরে প্রথম টেস্ট) → FAIL — cookies-2-র মতো
+  cookies-1-এর account-ও এই IP থেকে বার্ন হয়ে গেছে।
+- android_vr (guest) + PO token → FAIL।
+- অফিসিয়াল লাইভ Invidious instance তালিকা (GitHub instances.md, ১১টা instance,
+  `?local=true` সহ) + ৩টা Piped API প্রোব → **সব dead/no-audio** — public mirror
+  infra এই crackdown-এ মরে গেছে; বড় ডাউনলোডার সাইট/বটগুলো তাই paid residential
+  proxy pool বা নিজস্ব clean-IP infra চালায়। আমাদের admin panel-এর proxy field ঠিক
+  সেই পথ — proxy URL দিলেই কাজ শুরু (restart লাগে না)।
+
 ## v5 — BasicDeploy liberation + AWS EC2 / any-VPS edition (current)
 
 BasicDeploy-এর 250 MB RAM-lock, forced reverse proxy, HTML-injection workaround —
@@ -570,3 +619,86 @@ Admin panel থেকে bot disconnect করে আবার connect দিল
 - **টেস্ট প্রমাণ (আসল API দিয়ে):** setWebhook করে হুবহু ওই অবস্থা বানানো → connect →
   লগে `webhook is active → deleteWebhook: ok → polling` — webhook পরে url="" ✓
   প্রক্রিয়া জীবিত ✓ (১৪টা আটকে-থাকা পুরনো message-ও সঙ্গে সঙ্গে deliver হয়েছে)
+
+## v0.4.2 বোনাস ৫ — "engine unreachable: timeout" এর আসল কারণ: queue stampede
+
+- **লক্ষণ:** bot-এ ⚠️ "engine unreachable: The operation was aborted due to
+  timeout" — engine আসলে মরেনি, পুরো VPS দাবানলের মতো ভারী ছিল (load 29 একটা
+  1 vCPU/908MB বক্সে; sshd পর্যন্ত আটকে যাচ্ছিল)
+- **কারণ:** bot-এর queue worker-এর সংখ্যা engine-এর "downloads at once" সেটিং
+  অনুসরণ করত — প্রতিটা worker নিজের yt-dlp search + download + ffmpeg encode +
+  send চালায়। বিশাল playlist (২০০ track) দিলে ৪টা সমান্তরাল পাইপলাইন → রাম শেষ →
+  swap-thrash → সব টাইমআউট। ছোট VPS-এ এটা ডুবনের প্রকিপাক্ক রেসিপি
+- **ফিক্স:** bot এখন **সবসময় এক track একবারে** (conc=1) — search, download,
+  encode, send সব সিরিয়াল। ধীর কিন্তু অসীম স্থিতিশীল; progress-প্যানেল আগের মতোই
+  (এক লাইনে চলমান track, বাকিরা waiting)
+- **সাথে:** VPS-এ swap আছে কি না যাচাই করা হলো (2G swapfile সক্রিয়), আটকে-থাকা
+  yt-dlp পাইল মৃত্যুদণ্ড, engine restart — যাচাই: yt-dlp একবারে ১টা, load 29→3,
+  engine 200 in 0.02s, মেমরি ৪৯০MB ফ্রি, queue 197→196 করে স্থিতিশীলভাবে নামছে
+
+## v0.4.2 বোনাস ৬ — পূর্ণাঙ্গ অডিট ও speed pass
+
+সম্পূর্ণ সোর্স-রিডিং (৭৬ ফাইল) + রিয়েল-ব্রাউজার টেস্ট + সার্ভার-টাইমিং অডিটের ফল:
+
+- **/api/status cache**: প্রতি কলে ffmpeg/yt-dlp ভার্সন-চেক (~300ms; সাইট 20s করে poll
+  করে) → ৬০-সেকেন্ড মেমোরি ক্যাশ → **300ms → 7ms** (৪২ গুণ)
+- **Encoding phase UI**: ডাউনলোডের শেষ ধাপে (yt-dlp শেষে ffmpeg MP3 encode) UI "Downloading
+  100%" আটকে দেখাত — এখন "Encoding MP3…" (বড় বাটন) ও "🎧 encoding…" (track row)
+- **অডিট ফলাফল**: সব ফিচার ব্রাউজারে পাস (analyze/download/playlist ZIP/quality/admin/mobile
+  375px) — zero console error, zero horizontal overflow
+- **প্রতিযোগী টেস্ট**: cobalt.tools/notube.net/ytmp3.gl — তিনটাই অটোমেশন/ডেটাসেন্টার ট্রাফিক
+  ব্লক করে; TuneLoad পুরো flow ব্লক-ছাড়া পাস (নিজেই একটা প্রতিযোগীতা-সুবিধা)
+- বিস্তারিত: download/TuneLoad-Audit-Report.docx (বাংলা, ৮ পৃষ্ঠা)
+
+## v0.4.3 — গভীর-ভেরিফিকেশন রাউন্ড (ffprobe + স্টোরেজ + সিকিউরিটি + restart)
+
+- **CRITICAL speed fix — cache self-destruct**: /api/download-file ক্যাশ-কপি শনাক্তে
+  process.cwd() ব্যবহার করত (standalone-এ TL_APP_DIR-এর সাথে মেলে না) → প্রতি native
+  ডাউনলোডের পর ক্যাশ কপি ৬০s-এ মুছে যেত → রিপিট ডাউনলোড কখনো ক্যাশ-হিট হতো না।
+  AUDIO_CACHE_DIR দিয়ে মিলানো হয়েছে। **প্রমাণিত: রিপিট ডাউনলোড এখন X-Cache: hit
+  0.008s (আগে ~২০-৩০s প্রতিবার)**
+- **cleanup.ts**: fs.rmSync-এ recursive:true — ডিরেক্টরি (bot-এর job-* কাজ-ফোল্ডার)
+  আগে কখনো sweep হতো না (EISDIR silently swallowed)
+- **botsupervisor.ts**: tgbot.log 5MB-এ rotate (tgbot.log.1) — আনবাউন্ডেড লগ-গ্রোথ বন্ধ
+- **orphan kill**: ৬.৪ ঘণ্টা ধরে idle পুরনো lock-holder প্রসেস (পুরনো ভার্সনের অবশেষ) —
+  বর্তমান সোর্সে এই spawn কোডই নেই; RAM এখন 425MB used / 483 free
+- **ভেরিফিকেশন**: ffprobe decode CLEAN (fresh + cached delivery) · সব admin endpoint
+  auth ছাড়া 401 · restart ×2 (engine+bot ≤20s respawn, queue persist→revive 197→125
+  drain) · bot = ঠিক ১ instance (PID-lock) · ব্রাউজার স্মোক পাস
+- বিস্তারিত + PASS/PARTIAL/NOT TESTED ম্যাট্রিক্স: download/TuneLoad-Audit-Report.docx
+
+## v0.4.4 — bot-parallel ফিক্স + admin panel সম্পূর্ণ টেস্ট + Spotify যাচাই
+
+- **CRITICAL UX/perf fix — Bot queue parallel**: tgbot.mjs-এ `const conc = 1` hardcoded ছিল
+  (পুরনো swap-thrash ঘটনার পর) — admin-এর maxConcurrency শুধু engine gate, bot-এ পৌঁছাত না;
+  admin UI-এর লেখাও ভুল প্রতিশ্রুতি দিচ্ছিল ("৩ দিলে bot-ও ৩টা নামাবে")। এখন নতুন সেটিং
+  **Engine settings → Bot queue parallel (1-4, default 2)** — bot প্রতি queue-run-এ
+  /api/internal-config (x-internal-key) থেকে তাজা মান পড়ে, restart লাগে না; আপলোড সিরিয়াল
+  থেকেই (Telegram ordering/rate-limit) কিন্তু ডাউনলোড parallel → upload সময় পরের download-এর
+  আড়ালে লুকিয়ে যায়। ভুল মান (9) → 400 বাউন্স, পার্সিস্ট হয় না।
+- **Spotify ১০০% লাইভ-ভেরিফাইড (cookie ছাড়াই)**: track (Rick Astley) resolve+match ✓;
+  playlist "Today's Top Hits" 50/50 match ✓; album (Emotion Deluxe) cookie ছাড়াই resolve ✓
+  (Spotify embed এখন album-ও দেয় — কোডের পুরনো নোট বাসি); সম্পূর্ণ e2e: matched videoId →
+  engine → 8.58MB MP3 (3:33 হুবহু, 321kbps) → ffprobe decode CLEAN ✓। sp_dc cookie
+  save/clear UI ✓ (মাস্কড প্রিভিউ — লিক নেই); সত্যিকারের sp_dc ছাড়া web-API পাথ টেস্ট
+  করা যায় না (একমাত্র অবশিষ্ট)।
+- **Admin panel প্রতিটা control লাইভ-টেস্টেড**: maxConcurrency/botParallel/runGapMs save
+  + persist + restore ✓; delivery blob↔native ✓; playlistDelivery zip↔separate ✓;
+  autoPrefetch on↔off ✓; invalid inputs বাউন্স ✓; cookie set #1+#2 আসল YouTube যাচাই ✓✓;
+  YouTube sign-in garbage প্রত্যাখৃত (কিছু সেভ হয় না) ✓; password পূর্ণ cycle (বদল→পুরনো
+  বাতিল→নতুন কাজ→ফিরিয়ে দেওয়া) ✓; Telegram connected display ✓ (disconnect ইচ্ছাকৃতভাবে
+  টাচ করা হয়নি — লাইভ bot)।
+- **1GB RAM-এ 4-concurrent stress PASS**: ৪টা ৩-৬ মিনিটের ট্র্যাক একসাথে — 51.8/59.0/60.2/
+  61.1s (serial ~95s হতো), সব ফাইল সঠিক duration, no OOM, swap peak 44MB, RAM peak 535MB
+  (free 239MB) → ব্যবহারকারীর botParallel=4 নিরাপদ; 2GB+ RAM-এ 4+ আরও ভালো।
+
+## 2026-11-26 — Landing redesign (allmediadownloader.com style)
+
+- index.tsx rebuilt as a landing page: sticky nav (How it works / iPhone / FAQ),
+  hero "Save anything. From anywhere.", working downloader in the hero, capability
+  grid, three-steps, three-doors (web / TG bot / iPhone Shortcut recipe using
+  /api/info + /api/download-file), 8-question FAQ, final CTA band.
+- ALL download logic preserved unchanged (states, ZIP batch, pool, native/blob).
+- _document.tsx retitled: TuneLoad — Save anything from anywhere.
+- Backup: src/pages/index.tsx.bak-20261126. Build OK, verified live (HTTP 200,
+  real-link analysis renders track card + quality chips).

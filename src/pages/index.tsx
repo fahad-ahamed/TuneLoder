@@ -51,6 +51,8 @@ type DlState = {
   ms?: number;
   sizeKB?: number;
   hint?: string;
+  /** server is re-encoding the finished download to MP3 (shows "Encoding…") */
+  enc?: boolean;
   pct?: number;
   speed?: string;
   eta?: string;
@@ -508,7 +510,7 @@ export default function Home() {
           if (j?.phase === "downloading" || j?.phase === "encoding" || j?.phase === "starting") {
             setDl((s) => ({
               ...s,
-              [t.videoId]: { status: "downloading", pct: j.pct, speed: j.speed, eta: j.eta },
+              [t.videoId]: { status: "downloading", enc: j.phase === "encoding", pct: j.pct, speed: j.speed, eta: j.eta },
             }));
           }
         })
@@ -867,6 +869,9 @@ export default function Home() {
 
   /* ---------------- render ---------------- */
 
+  const [origin, setOrigin] = useState("");
+  useEffect(() => setOrigin(window.location.origin), []);
+
   const zipActive = batchRunning && plDelivery === "zip" && zipRun?.status === "running";
 
   return (
@@ -875,24 +880,27 @@ export default function Home() {
       <div className="pointer-events-none fixed inset-0 overflow-hidden">
         <div className="absolute -top-40 left-1/2 -translate-x-1/2 h-[420px] w-[680px] rounded-full bg-rose-600/15 blur-[120px]" />
         <div className="absolute bottom-0 right-0 h-[300px] w-[400px] rounded-full bg-orange-500/10 blur-[110px]" />
+        <div className="absolute top-[38%] left-0 h-[300px] w-[340px] rounded-full bg-violet-600/10 blur-[110px]" />
       </div>
 
       {/* header */}
-      <header className="relative z-10">
-        <div className="mx-auto max-w-5xl px-4 sm:px-6 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
+      <header className="sticky top-0 z-20 border-b border-border/60 bg-zinc-100/80 dark:bg-zinc-950/80 backdrop-blur">
+        <div className="mx-auto max-w-6xl px-4 sm:px-6 h-16 flex items-center justify-between">
+          <a href="#dl" className="flex items-center gap-2.5">
             <div className="h-9 w-9 rounded-xl bg-gradient-to-br from-rose-500 to-red-700 grid place-items-center shadow-lg shadow-rose-900/40">
               <Music4 className="h-5 w-5 text-white" />
             </div>
             <div className="leading-tight">
               <div className="font-bold tracking-tight text-[17px]">TuneLoad</div>
-              <div className="text-[11px] text-muted-foreground/80 font-medium">YouTube to MP3</div>
+              <div className="text-[11px] text-muted-foreground/80 font-medium">Save anything. From anywhere.</div>
             </div>
-          </div>
+          </a>
           <div className="flex items-center gap-2">
-            <Badge variant="outline" className="hidden sm:inline-flex border-border bg-card/60 text-muted-foreground gap-1.5">
-              <Zap className="h-3 w-3 text-rose-600 dark:text-rose-400" /> 320 kbps
-            </Badge>
+            <nav className="hidden md:flex items-center gap-1 mr-1">
+              <a href="#how" className="px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground rounded-lg hover:bg-secondary/60 transition-colors">How it works</a>
+              <a href="#shortcut" className="px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground rounded-lg hover:bg-secondary/60 transition-colors">iPhone</a>
+              <a href="#faq" className="px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground rounded-lg hover:bg-secondary/60 transition-colors">FAQ</a>
+            </nav>
             {tgUsername && (
               <a href={`https://t.me/${tgUsername}`} target="_blank" rel="noreferrer" aria-label="Open Telegram bot">
                 <Button
@@ -916,22 +924,28 @@ export default function Home() {
       </header>
 
       {/* main */}
-      <main className="relative z-10 flex-1 mx-auto w-full max-w-5xl px-4 sm:px-6 pb-24">
-        {/* hero + input */}
-        <section className="pt-10 sm:pt-16 pb-8 sm:pb-10 text-center">
-          <div className="inline-flex items-center gap-2 rounded-full border border-border bg-card/60 px-3.5 py-1.5 text-xs font-medium text-muted-foreground mb-5">
+      <main className="relative z-10 flex-1 mx-auto w-full max-w-6xl px-4 sm:px-6 pb-24">
+        {/* ============ HERO ============ */}
+        <section id="dl" className="pt-12 sm:pt-20 pb-8 sm:pb-10 text-center scroll-mt-20">
+          <div className="inline-flex items-center gap-2 rounded-full border border-border bg-card/60 px-3.5 py-1.5 text-xs font-medium text-muted-foreground mb-6">
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-            Playlist support · All qualities · No ads
+            YouTube · YouTube Music · Spotify — no ads, no waiting rooms
           </div>
-          <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-balance">
-            Download YouTube audio as{" "}
-            <span className="bg-gradient-to-r from-rose-400 to-orange-400 bg-clip-text text-transparent">MP3</span>
+          <h1 className="text-[clamp(2.2rem,8.5vw,4.6rem)] leading-[1.04] font-extrabold tracking-tight text-balance">
+            Save anything.
+            <br />
+            <span className="bg-gradient-to-r from-rose-400 via-red-400 to-orange-400 bg-clip-text text-transparent">
+              From anywhere.
+            </span>
           </h1>
-          <p className="mt-3 text-muted-foreground text-sm sm:text-base max-w-xl mx-auto">
-            Paste a video or playlist link. Fast, clean, high quality.
+          <p className="mt-4 text-muted-foreground text-sm sm:text-base max-w-2xl mx-auto leading-relaxed">
+            Paste a YouTube or Spotify link and get clean MP3s — up to{" "}
+            <span className="font-semibold text-foreground">320 kbps</span> with proper tags.
+            Full playlists come back as <span className="font-semibold text-foreground">one ZIP</span>.
+            No account. No app. It just works.
           </p>
 
-          <div className="mt-7 mx-auto max-w-2xl">
+          <div className="mt-8 mx-auto max-w-2xl">
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -945,8 +959,8 @@ export default function Home() {
                   ref={inputRef}
                   value={url}
                   onChange={(e) => setUrl(e.target.value)}
-                  placeholder="https://youtube.com/watch?v=… or playlist link"
-                  className="h-12 pl-10 pr-4 text-[15px] bg-card/80 border-border focus-visible:ring-rose-500/50 focus-visible:border-rose-600/60 placeholder:text-muted-foreground/70"
+                  placeholder="https://youtube.com/watch?v=… · youtu.be/… · open.spotify.com/…"
+                  className="h-13 pl-10 pr-4 text-[15px] bg-card/80 border-border focus-visible:ring-rose-500/50 focus-visible:border-rose-600/60 placeholder:text-muted-foreground/70 rounded-xl"
                 />
               </div>
               <div className="flex gap-2.5">
@@ -954,7 +968,7 @@ export default function Home() {
                   type="button"
                   variant="outline"
                   onClick={pasteFromClipboard}
-                  className="h-12 px-4 border-border bg-card/80 hover:bg-secondary hover:text-white"
+                  className="h-13 px-4 border-border bg-card/80 hover:bg-secondary hover:text-white rounded-xl"
                 >
                   <ClipboardPaste className="h-4 w-4 sm:mr-1.5" />
                   <span className="hidden sm:inline">Paste</span>
@@ -962,13 +976,16 @@ export default function Home() {
                 <Button
                   type="submit"
                   disabled={loading}
-                  className="h-12 px-6 font-semibold bg-gradient-to-r from-rose-500 to-red-600 hover:from-rose-400 hover:to-red-500 text-white shadow-lg shadow-rose-900/40"
+                  className="h-13 px-7 font-semibold bg-gradient-to-r from-rose-500 to-red-600 hover:from-rose-400 hover:to-red-500 text-white shadow-lg shadow-rose-900/40 rounded-xl"
                 >
                   {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <Download className="h-5 w-5" />}
                   <span className="ml-1.5">{loading ? "Reading…" : "Get tracks"}</span>
                 </Button>
               </div>
             </form>
+            <p className="mt-2.5 text-[11px] text-muted-foreground/70">
+              Paste or type a complete link — analysis starts automatically the moment it lands.
+            </p>
           </div>
 
           {/* quality selector — Spotify tiers when the source is Spotify */}
@@ -1000,6 +1017,7 @@ export default function Home() {
           </div>
         </section>
 
+        {/* ============ RESULTS ============ */}
         {/* loading skeleton */}
         {loading && (
           <section className="mx-auto max-w-3xl">
@@ -1210,31 +1228,193 @@ export default function Home() {
           </section>
         )}
 
-        {/* empty-state hint */}
-        {!info && !loading && (
-          <section className="mx-auto max-w-3xl grid grid-cols-1 sm:grid-cols-3 gap-3">
+        {/* ============ LANDING: WHAT IT TAKES ============ */}
+        <section className="pt-20 sm:pt-24">
+          <div className="text-center max-w-2xl mx-auto">
+            <h2 className="text-[clamp(1.8rem,6vw,2.8rem)] font-extrabold tracking-tight leading-tight">
+              One engine.
+              <span className="bg-gradient-to-r from-rose-400 to-orange-400 bg-clip-text text-transparent"> Every link you save.</span>
+            </h2>
+            <p className="mt-3 text-muted-foreground text-sm sm:text-base leading-relaxed">
+              The same engine powers this site and the Telegram bot — parallel streams, live progress,
+              honest errors. Nothing to install.
+            </p>
+          </div>
+          <div className="mt-8 grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4">
             {[
-              { icon: ListMusic, t: "Playlists", d: "Full playlists & mixes — pick the tracks you want" },
-              { icon: Gauge, t: "Fast engine", d: "Direct audio streams, parallel providers, no waiting rooms" },
-              { icon: Music4, t: "High quality", d: "Up to 320 kbps MP3 with proper ID3 tags" },
+              { icon: Music4, t: "YouTube & Shorts", d: "Videos, Shorts, live replays — the full video, audio only, best stream available" },
+              { icon: ListMusic, t: "Playlists & mixes", d: "Whole playlists become one ZIP — pick exactly which tracks go inside" },
+              { icon: Gauge, t: "Spotify, matched", d: "Spotify tracks, albums and playlists are matched to YouTube audio automatically" },
+              { icon: FileArchive, t: "One-click ZIP", d: "100+ tracks, one tap, one file — arrives like any normal download" },
+              { icon: Zap, t: "Live progress", d: "Per-track %, speed and ETA while the engine works — no mystery spinners" },
+              { icon: Send, t: "Telegram bot", d: "Send links to the bot and it queues songs for you — same engine, 24/7" },
             ].map((f) => (
-              <div key={f.t} className="rounded-2xl border border-border/80 bg-card/40 p-4">
+              <div key={f.t} className="rounded-2xl border border-border/80 bg-card/40 p-4 sm:p-5 hover:bg-card/70 transition-colors">
                 <f.icon className="h-5 w-5 text-rose-600 dark:text-rose-400" />
-                <div className="mt-2.5 font-semibold text-sm">{f.t}</div>
-                <div className="mt-1 text-xs leading-relaxed text-muted-foreground/80">{f.d}</div>
+                <div className="mt-3 font-bold text-sm tracking-tight">{f.t}</div>
+                <div className="mt-1.5 text-xs leading-relaxed text-muted-foreground/80">{f.d}</div>
               </div>
             ))}
-          </section>
-        )}
+          </div>
+        </section>
+
+        {/* ============ LANDING: THREE STEPS ============ */}
+        <section id="how" className="pt-20 sm:pt-24 scroll-mt-20">
+          <div className="text-center max-w-2xl mx-auto">
+            <h2 className="text-[clamp(1.8rem,6vw,2.8rem)] font-extrabold tracking-tight leading-tight">
+              Three steps to your first download
+            </h2>
+          </div>
+          <div className="mt-8 grid gap-4 sm:gap-5 md:grid-cols-3">
+            {[
+              { n: "01", t: "Copy the link", d: "In the YouTube or Spotify app tap Share → Copy. On desktop, copy straight from the address bar.", icon: Link2 },
+              { n: "02", t: "Paste it above", d: "Drop the link in the box — the track or playlist appears with its thumbnail before you even click.", icon: ClipboardPaste },
+              { n: "03", t: "Pick quality, save", d: "128–320 kbps — your call. One track downloads instantly; a playlist arrives as one ZIP.", icon: Download },
+            ].map((s) => (
+              <div key={s.n} className="rounded-2xl border border-border/80 bg-card/40 p-5 sm:p-7">
+                <div className="flex items-center justify-between">
+                  <s.icon className="h-5 w-5 text-rose-600 dark:text-rose-400" />
+                  <span className="text-[11px] font-mono font-bold text-muted-foreground/60">{s.n}</span>
+                </div>
+                <div className="mt-4 font-bold tracking-tight text-base sm:text-lg">{s.t}</div>
+                <p className="mt-2 text-sm leading-relaxed text-muted-foreground/80">{s.d}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* ============ LANDING: FROM ANYWHERE (web / TG / iPhone shortcut) ============ */}
+        <section id="shortcut" className="pt-20 sm:pt-24 scroll-mt-20">
+          <div className="text-center max-w-2xl mx-auto">
+            <h2 className="text-[clamp(1.8rem,6vw,2.8rem)] font-extrabold tracking-tight leading-tight">
+              Use it from anywhere
+            </h2>
+            <p className="mt-3 text-muted-foreground text-sm sm:text-base leading-relaxed">
+              Same engine, three doors. The web works everywhere; the bot queues for you; the Shortcut
+              downloads straight from the iOS share sheet.
+            </p>
+          </div>
+          <div className="mt-8 grid gap-4 sm:gap-5 md:grid-cols-3">
+            {/* web */}
+            <div className="rounded-2xl border border-border/80 bg-card/40 p-5 sm:p-6 flex flex-col">
+              <div className="h-10 w-10 rounded-xl bg-rose-600/15 grid place-items-center">
+                <Download className="h-5 w-5 text-rose-600 dark:text-rose-400" />
+              </div>
+              <div className="mt-4 font-bold tracking-tight">This website</div>
+              <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground/80 flex-1">
+                Works in any browser — Android, iPhone, Windows, Mac. Bookmark it and you&apos;re done.
+                Playlists come back as a ZIP that iPhones open natively in Files.
+              </p>
+              <a href="#dl" className="mt-4"><Button size="sm" className="w-full bg-gradient-to-r from-rose-500 to-red-600 hover:from-rose-400 hover:to-red-500 text-white">Open the downloader</Button></a>
+            </div>
+            {/* telegram */}
+            <div className="rounded-2xl border border-border/80 bg-card/40 p-5 sm:p-6 flex flex-col">
+              <div className="h-10 w-10 rounded-xl bg-sky-500/15 grid place-items-center">
+                <Send className="h-5 w-5 text-sky-600 dark:text-sky-400" />
+              </div>
+              <div className="mt-4 font-bold tracking-tight">Telegram bot</div>
+              <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground/80 flex-1">
+                {tgUsername
+                  ? `Send any YouTube link to @${tgUsername} — it queues the song and delivers the MP3 right in the chat, even when you're offline.`
+                  : "Send any YouTube link to the bot — it queues the song and delivers the MP3 right in the chat, even when you're offline."}
+              </p>
+              {tgUsername && (
+                <a href={`https://t.me/${tgUsername}`} target="_blank" rel="noreferrer" className="mt-4">
+                  <Button size="sm" variant="outline" className="w-full border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-600 dark:text-sky-400 gap-1.5">
+                    <Send className="h-3.5 w-3.5" /> Open @ {tgUsername}
+                  </Button>
+                </a>
+              )}
+            </div>
+            {/* iOS shortcut recipe */}
+            <div className="rounded-2xl border border-border/80 bg-card/40 p-5 sm:p-6 flex flex-col">
+              <div className="h-10 w-10 rounded-xl bg-violet-600/15 grid place-items-center">
+                <Zap className="h-5 w-5 text-violet-600 dark:text-violet-400" />
+              </div>
+              <div className="mt-4 font-bold tracking-tight">iPhone Shortcut</div>
+              <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground/80 flex-1">
+                Build a personal Shortcut once (2 minutes) and share any YouTube link straight from the
+                iOS share sheet — the MP3 lands in your Files, no browser at all.
+              </p>
+              <details className="mt-4 rounded-xl border border-border bg-secondary/30">
+                <summary className="cursor-pointer px-4 py-3 text-sm font-semibold flex items-center justify-between">
+                  Show the recipe
+                  <span className="text-muted-foreground/60 text-xs">6 actions</span>
+                </summary>
+                <ol className="px-4 pb-4 pt-1 text-[13px] leading-relaxed text-muted-foreground/90 space-y-2 list-decimal list-inside">
+                  <li>Shortcuts app → <b>+</b> → add <b>Receive</b> (Apps and 18 more) <b>from Share Sheet</b>; if there&apos;s no input: <b>Get Clipboard</b>.</li>
+                  <li><b>Get contents of URL</b> → <code className="font-mono text-[11px] bg-secondary px-1 rounded">{origin || "https://your-site"}/api/info</code> — Method <b>POST</b>, Request Body → JSON: <code className="font-mono text-[11px] bg-secondary px-1 rounded">{`{"url": "Shortcut Input"}`}</code></li>
+                  <li><b>Get Dictionary Value</b> → key <code className="font-mono text-[11px] bg-secondary px-1 rounded">track.videoId</code>, value = Contents of URL.</li>
+                  <li><b>URL</b> action → <code className="font-mono text-[11px] bg-secondary px-1 rounded">{origin || "https://your-site"}/api/download-file?v=[videoId]&amp;b=320</code></li>
+                  <li><b>Get contents of URL</b> again (or <b>Download URL</b>) → the MP3 arrives in Files.</li>
+                  <li>Name it &quot;TuneLoad&quot;, pin it to the share sheet. Done — share a YouTube link any time.</li>
+                </ol>
+                <p className="px-4 pb-4 text-[11px] text-muted-foreground/70">
+                  Tip: replace <b>b=320</b> with 128/192/256 for smaller files. The recipe reads your site&apos;s
+                  address automatically — copy values from the highlighted boxes.
+                </p>
+              </details>
+            </div>
+          </div>
+        </section>
+
+        {/* ============ LANDING: FAQ ============ */}
+        <section id="faq" className="pt-20 sm:pt-24 scroll-mt-20">
+          <div className="text-center max-w-2xl mx-auto">
+            <h2 className="text-[clamp(1.8rem,6vw,2.8rem)] font-extrabold tracking-tight leading-tight">Good to know</h2>
+          </div>
+          <div className="mt-8 mx-auto max-w-3xl space-y-2.5">
+            {[
+              { q: "Which links does it support?", a: "YouTube videos, Shorts, live replays, playlists and mixes — plus Spotify tracks, albums and playlists. Spotify links are matched to the same song on YouTube automatically, so you get the real audio file either way." },
+              { q: "Audio only, or video too?", a: "TuneLoad is built for audio: MP3 at 128, 192, 256 or 320 kbps with proper ID3 tags and cover art. Pick the quality chips under the box before you download." },
+              { q: "Where do my downloads go?", a: "Single tracks land in your browser's normal download list. Playlists arrive as one ZIP — iPhones and Androids open ZIPs natively in the Files app. On desktop Chrome you can also save straight into a folder you pick." },
+              { q: "How fast is it, really?", a: "The engine opens parallel streams and shows a live percentage, speed and ETA for every track. A typical 4-minute song finishes in seconds; the bottleneck is YouTube itself, not the site." },
+              { q: "Is it free? Do I need an account?", a: "Yes and no — it's free and there's no sign-up. No email, no trial, no ads on this page. The Telegram bot is the same engine with the same answer." },
+              { q: "Why does a playlist become a ZIP?", a: "Browsers cap how many files a site can save at once. One ZIP is one reliable download for 10 or 100 tracks — and you can untick anything you don't want before it starts." },
+              { q: "Does it work on iPhone/iPad?", a: "Yes — Safari handles single tracks and ZIPs out of the box. For the fastest flow, build the 6-action Shortcut in the section above and download straight from the share sheet." },
+              { q: "What about copyright?", a: "The service is for personal use — saving your own playlists for offline listening. Respect the rights of creators and the platforms' terms when you use it." },
+            ].map((f) => (
+              <details key={f.q} className="group rounded-2xl border border-border/80 bg-card/40 overflow-hidden">
+                <summary className="cursor-pointer px-5 py-4 text-sm sm:text-[15px] font-semibold flex items-center justify-between gap-3 list-none">
+                  {f.q}
+                  <span className="shrink-0 h-6 w-6 rounded-full border border-border bg-secondary/50 grid place-items-center text-muted-foreground/70 text-base leading-none transition-transform group-open:rotate-45">+</span>
+                </summary>
+                <p className="px-5 pb-4 text-sm leading-relaxed text-muted-foreground/85">{f.a}</p>
+              </details>
+            ))}
+          </div>
+        </section>
+
+        {/* ============ LANDING: FINAL CTA ============ */}
+        <section className="pt-20 sm:pt-28">
+          <div className="rounded-3xl border border-border/70 bg-gradient-to-b from-card/90 to-card/40 px-6 py-12 sm:px-10 sm:py-16 text-center">
+            <h2 className="text-[clamp(1.9rem,7vw,3.4rem)] font-extrabold tracking-tight leading-tight text-balance">
+              Stop hunting for converters.
+              <br />
+              <span className="bg-gradient-to-r from-rose-400 to-orange-400 bg-clip-text text-transparent">Start saving.</span>
+            </h2>
+            <p className="mt-4 text-muted-foreground text-sm sm:text-base max-w-xl mx-auto leading-relaxed">
+              The box is at the top — it&apos;s been listening this whole time.
+            </p>
+            <a href="#dl" className="inline-block mt-7">
+              <Button size="lg" className="h-13 px-8 font-semibold bg-gradient-to-r from-rose-500 to-red-600 hover:from-rose-400 hover:to-red-500 text-white shadow-lg shadow-rose-900/40 rounded-xl">
+                <Download className="h-5 w-5" />
+                <span className="ml-2">Paste a link</span>
+              </Button>
+            </a>
+          </div>
+        </section>
       </main>
 
-      {/* footer (sticky) */}
+      {/* footer */}
       <footer className="relative z-10 mt-auto border-t border-border/60 bg-zinc-100/80 dark:bg-zinc-950/80 backdrop-blur">
-        <div className="mx-auto max-w-5xl px-4 sm:px-6 py-3 sm:py-0 sm:h-14 flex flex-col sm:flex-row items-center justify-center sm:justify-between gap-1 text-xs text-muted-foreground/70 text-center">
-          <span className="font-medium text-muted-foreground/80">TuneLoad</span>
+        <div className="mx-auto max-w-6xl px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-1.5 text-xs text-muted-foreground/70 text-center">
+          <span className="font-medium text-muted-foreground/80">TuneLoad — Save anything. From anywhere.</span>
           <span className="flex items-center gap-3">
-            <span>Audio falls under YouTube ToS — for personal use only</span>
+            <a href="#how" className="hover:text-muted-foreground">How it works</a>
+            <a href="#faq" className="hover:text-muted-foreground">FAQ</a>
             <a href="/admin" className="underline hover:text-muted-foreground">Admin</a>
+            <span>Audio falls under YouTube ToS — for personal use only</span>
           </span>
         </div>
       </footer>
@@ -1298,9 +1478,11 @@ function DownloadButton({
         {busy
           ? state?.status === "queued"
             ? "Queued…"
-            : state?.pct != null
-              ? `Downloading ${Math.round(state.pct)}%`
-              : "Downloading…"
+            : state?.enc
+              ? "Encoding MP3…"
+              : state?.pct != null && state.pct < 100
+                ? `Downloading ${Math.round(state.pct)}%`
+                : "Downloading…"
           : state?.status === "sent"
             ? "Sent to your browser ✓"
             : state?.status === "done"
@@ -1375,7 +1557,9 @@ function TrackRow({
       )}
       {state?.status === "downloading" && (
         <div className="flex items-center gap-1.5 text-xs text-muted-foreground shrink-0 tabular-nums">
-          {state.pct != null ? (
+          {state.enc ? (
+            <span className="text-muted-foreground/90">🎧 encoding…</span>
+          ) : state.pct != null ? (
             <>
               <span className="text-rose-700 dark:text-rose-300 font-semibold">{Math.round(state.pct)}%</span>
               {state.speed && <span className="hidden sm:inline text-muted-foreground/80">{state.speed}</span>}

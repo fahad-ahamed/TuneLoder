@@ -10,6 +10,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { getSettings } from "./settings";
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -299,6 +300,7 @@ async function getPlaylistViaYtdlp(playlistId: string): Promise<{ title: string;
     "--socket-timeout", "15", "--retries", "2", "--extractor-retries", "1",
     "--js-runtimes", process.env.JS_RUNTIME || "node",
     "--remote-components", "ejs:github",
+    ...(getSettings().proxyUrl ? ["--proxy", getSettings().proxyUrl] : []),
   ];
   // second attempt carries the user's newest cookie set — playlist metadata is
   // public, but YouTube sometimes bot-checks datacenter IPs harder; a logged-in

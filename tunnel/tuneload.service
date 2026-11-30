@@ -1,0 +1,19 @@
+[Unit]
+Description=TuneLoad — YouTube to MP3 (web + Telegram bot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ubuntu/tuneload
+ExecStart=/home/ubuntu/tuneload/scripts/start.sh
+Restart=always
+RestartSec=5
+# no RAM/CPU limits — the box is yours (raise KillSignal grace for big zips)
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Environment=NODE_ENV=production
+Environment=NEXT_TELEMETRY_DISABLED=1
+
+[Install]
+WantedBy=multi-user.target

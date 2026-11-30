@@ -1,8 +1,7 @@
 import { NextRequest } from "next/server";
 import fs from "fs";
-import path from "path";
 import { Readable } from "stream";
-import { resolveAudio } from "@/lib/ytd/providers";
+import { resolveAudio, AUDIO_CACHE_DIR } from "@/lib/ytd/providers";
 import { updateJob, jobKey } from "@/lib/ytd/jobs";
 import { startSweeper, scheduleRemoval } from "@/lib/ytd/cleanup";
 
@@ -73,8 +72,12 @@ export async function GET(req: NextRequest) {
       updateJob(jobKey(videoId, bitrate), { delivered: true });
     });
 
-    // cache copies are owned by the sweeper TTL; temp/converted copies go now
-    const isCacheCopy = mp3File.startsWith(path.join(process.cwd(), "data", "audio"));
+    // cache copies are owned by the sweeper TTL; temp/converted copies go now.
+    // ⚠️ compare against the TL_APP_DIR-aware cache dir — process.cwd() in
+    // standalone mode is .next/standalone, so the old check never matched and
+    // every native download deleted its own cache copy 60s later (repeats
+    // always missed the cache and paid the full download+encode again)
+    const isCacheCopy = mp3File.startsWith(AUDIO_CACHE_DIR);
     const cleanup = (ms: number) => {
       if (!isCacheCopy) scheduleRemoval(mp3File!, ms);
     };

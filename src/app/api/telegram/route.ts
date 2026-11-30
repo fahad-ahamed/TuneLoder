@@ -196,6 +196,15 @@ export async function POST(req: NextRequest) {
     // revoked/deleted bot — show the token's shape so they can compare
     const colon = token.indexOf(":");
     const shape = colon > 0 ? `${token.slice(0, colon)}:… · ${token.length} chars` : `${token.length} chars`;
+    const throttled = /too many requests/i.test(String(me?.description ?? ""));
+    if (throttled) {
+      return NextResponse.json(
+        {
+          error: `Telegram is flood-limiting this token (${shape}, ${me?.description}). That almost never happens to a fresh bot unless the token is ALSO being used somewhere else right now — a bot platform (basicdeploy etc.) or another app where it was added. Remove the bot there (or /revoke it in @BotFather and use the fresh token), wait a minute, then connect again. Your currently connected bot is untouched.`,
+        },
+        { status: 422 }
+      );
+    }
     return NextResponse.json(
       {
         error:

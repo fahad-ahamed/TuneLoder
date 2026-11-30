@@ -49,7 +49,11 @@ export function sweepNow() {
       const p = path.join(dir, f);
       try {
         const st = fs.statSync(p);
-        if (st.mtimeMs < cutoff) fs.rmSync(p, { force: true });
+        if (st.mtimeMs < cutoff) {
+          // rmSync needs recursive:true for directories — without it the EISDIR
+          // throw was swallowed and the bot's job-* work dirs never swept
+          fs.rmSync(p, { recursive: st.isDirectory(), force: true });
+        }
       } catch { /* noop */ }
     }
   }

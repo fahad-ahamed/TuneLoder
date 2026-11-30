@@ -18,11 +18,11 @@ BasicDeploy-এর মতো 250 MB RAM lock, forced reverse proxy, HTML injecti
 
 ```bash
 # আপনার লোকাল মেশিন থেকে কোড আপলোড করুন (zip হলে):
-scp TuneLoder-v0.3.0-VPS-clean-source.zip ubuntu@<EC2_PUBLIC_IP>:~ 
+scp TuneLoder-clean-fast-source.zip ubuntu@<EC2_PUBLIC_IP>:~ 
 ssh ubuntu@<EC2_PUBLIC_IP>
 
 # EC2-তে:
-cd ~ && unzip TuneLoder-v0.3.0-VPS-clean-source.zip -d tuneload && cd tuneload
+cd ~ && unzip TuneLoder-clean-fast-source.zip -d tuneload && cd tuneload
 sudo bash scripts/setup-ubuntu.sh
 ```
 

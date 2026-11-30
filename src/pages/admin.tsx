@@ -53,6 +53,8 @@ type EngineStatus = {
   queue?: { running?: number; waiting?: number; max?: number };
   settings?: {
     maxConcurrency?: number;
+    botParallel?: number;
+    proxyUrl?: string;
     runGapMs?: number;
     autoPrefetchPlaylist?: boolean;
     delivery?: "blob" | "native";
@@ -274,6 +276,8 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
   const [verifyBusy, setVerifyBusy] = useState<number | null>(null); // set id or -1 = all
   const [authBusy, setAuthBusy] = useState(false);
   const [conc, setConc] = useState<string>("");
+  const [botPar, setBotPar] = useState<string>("");
+  const [proxy, setProxy] = useState<string>("");
   const [gap, setGap] = useState<string>("");
   const [prefetch, setPrefetch] = useState(false);
   const [delivery, setDelivery] = useState<"blob" | "native">("blob");
@@ -291,6 +295,8 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
   const hydrateSettings = useCallback((s: EngineStatus["settings"]) => {
     if (!s) return;
     setConc((c) => (formDirty ? c : String(s.maxConcurrency ?? 0)));
+    setBotPar((c) => (formDirty ? c : String(s.botParallel ?? 2)));
+    setProxy((c) => (formDirty ? c : (s.proxyUrl ?? "")));
     setGap((g) => (formDirty ? g : String(s.runGapMs ?? 250)));
     setPrefetch((v) => (formDirty ? v : !!s.autoPrefetchPlaylist));
     setDelivery((d) => (formDirty ? d : s.delivery === "native" ? "native" : "blob"));
@@ -472,6 +478,8 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           maxConcurrency: Number(conc) || 0,
+          botParallel: Number(botPar) || 2,
+          proxyUrl: proxy.trim(),
           runGapMs: Number(gap) || 900,
           autoPrefetchPlaylist: prefetch,
           delivery,
@@ -666,13 +674,12 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
               faster but YouTube throttles harder. The number saved here overrides the server env
               <span className="font-mono"> MAX_CONCURRENCY</span> instantly — no restart needed.
               <br />
-              <b>এটা আসলে কী?</b> এই সংখ্যাটা হলো সার্ভারের yt-dlp engine একসাথে কতটা ডাউনলোড চালাবে —
-              ওয়েবসাইট আর Telegram bot মিলে একই সীমা ভাগ করে নেয়। আগে এটা ঠিকমতো কাজ করত না:
-              ওয়েবসাইটের playlist সর্বোচ্চ ২-এ আটকে ছিল আর bot একবারে ঠিক ১টা নামাত। এখন ঠিক করা
-              হয়েছে — এখানে <b>৩</b> দিলে ওয়েবসাইট (ZIP/folder/separate সব মোডে) এবং bot দুটোই
-              একসাথে ৩টা ট্র্যাক নামাবে; বাকিগুলো স্বয়ংক্রিয়ভাবে queue-তে অপেক্ষা করবে।
-              <b>সর্বোচ্চ ৮</b> = সব একসাথে। সতর্কতা: বেশি দিলে দ্রুত হবে, কিন্তু YouTube একই
-              account/IP থেকে অনেক request দেখলে rate-limit করতে পারে — cookie থাকলে <b>২–৩</b> রাখাই ভালো।
+              <b>এটা আসলে কী?</b> সার্ভারের yt-dlp engine একসাথে কতটা ডাউনলোড চালাবে — ওয়েবসাইট
+              আর bot মিলে একই সীমা ভাগ করে নেয়। বেশি দিলে দ্রুত হবে, কিন্তু YouTube একই IP থেকে
+              অনেক request দেখলে rate-limit করতে পারে — cookie থাকলে <b>২–৩</b> রাখাই ভালো।
+              <br />
+              <b>Bot-এর নিজস্ব parallel আলাদা সেটিং:</b> নিচের <b>Bot queue parallel</b> — সেটাও
+              দেখুন।
             </p>
             <Input
               type="number"
@@ -680,6 +687,52 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
               max={8}
               value={conc}
               onChange={(e) => { setConc(e.target.value); setFormDirty(true); }}
+              className="mt-2 h-10 bg-card/70 border-border font-mono text-sm focus-visible:ring-rose-500/50"
+            />
+          </div>
+          <div>
+            <label className="text-xs font-semibold text-foreground/80">
+              Bot queue parallel · bot একসাথে কয়টা ট্র্যাক নামাবে (1–4)
+            </label>
+            <p className="text-[10px] text-muted-foreground/70 mt-0.5 leading-relaxed">
+              Telegram bot-এর queue একসাথে কতটা ট্র্যাকের ডাউনলোড+encode চালাবে। আপলোড সবসময়
+              পরপর (সিরিয়াল) হয় — তাই ২ দিলে একটা ট্র্যাক Telegram-এ যাওয়ার সময় পরেরটা নামতে
+              শুরু করে: throughput প্রায় ২ গুণ, RAM খরচ সামান্য বাড়ে।
+              <br />
+              <b>এটা আসলে কী?</b> ডিফল্ট <b>২</b> — 1GB RAM VPS-এর জন্য নিরাপদ সুইট-স্পট। আগে এটা
+              কোডে ১-এ আটকে ছিল (পুরনো swap-thrash সমস্যার পর) আর admin panel-এ দেখাত না — এখন
+              এখানে বদলালেই পরের queue run থেকে কাজ করবে, restart লাগে না। <b>৪</b> দিলে আরও
+              দ্রুত, কিন্তু 1GB RAM-এ ঝুঁকিপূর্ণ — শুধু 2GB+ RAM-এ দিন।
+            </p>
+            <Input
+              type="number"
+              min={1}
+              max={4}
+              value={botPar}
+              onChange={(e) => { setBotPar(e.target.value); setFormDirty(true); }}
+              className="mt-2 h-10 bg-card/70 border-border font-mono text-sm focus-visible:ring-rose-500/50"
+            />
+          </div>
+          <div>
+            <label className="text-xs font-semibold text-foreground/80">
+              Download proxy (ঐচ্ছিক) · YouTube IP-block এর সমাধান
+            </label>
+            <p className="text-[10px] text-muted-foreground/70 mt-0.5 leading-relaxed">
+              YouTube এই সার্ভারের IP (datacenter) bot হিসেবে flag করলে সব ডাউনলোড
+              "Sign in to confirm you're not a bot" / খালি formats দেয় — এই প্যানেলের কোনো
+              সেটিং তাতে কাজে লাগে না। তখন এখানে একটা proxy URL দিলে সব yt-dlp কল সেটার
+              মধ্যে দিয়ে যাবে (ভিন্ন IP = পরিষ্কার শুরু)। ফরম্যাট:
+              <span className="font-mono"> http://user:pass@host:port</span> অথবা{" "}
+              <span className="font-mono">socks5://user:pass@host:port</span> — সবচেয়ে ভালো
+              কাজ করে residential/mobile proxy। খালি = বন্ধ। সেভ করলেই পরের ডাউনলোড থেকে
+              কাজ করবে, restart লাগে না। খারাপ proxy দিলে ডাউনলোড ফেল করবে — মুছে ফেললেই
+              আগের অবস্থায় ফিরে যাবে।
+            </p>
+            <Input
+              type="text"
+              placeholder="socks5://user:pass@host:port (খালি = বন্ধ)"
+              value={proxy}
+              onChange={(e) => { setProxy(e.target.value); setFormDirty(true); }}
               className="mt-2 h-10 bg-card/70 border-border font-mono text-sm focus-visible:ring-rose-500/50"
             />
           </div>

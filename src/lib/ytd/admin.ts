@@ -1,7 +1,9 @@
 /**
  * Admin authentication.
  *
- *  - Bootstrap password comes from .env ADMIN_PASSWORD (default "fahad").
+ *  - Bootstrap password comes from .env ADMIN_PASSWORD; without one a random
+ *    password is generated once (data/admin-bootstrap.txt) — never a guessable
+ *    default baked into the source.
  *  - Changing the password from the admin dashboard persists a scrypt hash in
  *    data/admin.json, which then takes precedence over .env.
  *  - Sessions are HttpOnly cookies holding an HMAC-signed token; the signing
@@ -20,10 +22,30 @@ const SECRET_FILE = path.join(DATA_DIR, "admin-secret.json");
 export const COOKIE_NAME = "tl_admin";
 const SESSION_MS = 7 * 24 * 3600 * 1000; // 7 days
 
-export const DEFAULT_ADMIN_PASSWORD =
-  process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.length >= 3
-    ? process.env.ADMIN_PASSWORD
-    : "fahad";
+/**
+ * Bootstrap password: .env ADMIN_PASSWORD wins. Without one, a RANDOM password
+ * is generated once, stored in data/admin-bootstrap.txt (0600) and echoed to
+ * the server log — no guessable default lives in the source anymore (the old
+ * hardcoded bootstrap password was a backdoor on fresh installs).
+ */
+function bootstrapPassword(): string {
+  if (process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.length >= 3) {
+    return process.env.ADMIN_PASSWORD;
+  }
+  const file = path.join(DATA_DIR, "admin-bootstrap.txt");
+  try {
+    const existing = fs.readFileSync(file, "utf8").trim();
+    if (existing) return existing;
+  } catch { /* generate below */ }
+  const p = crypto.randomBytes(9).toString("base64url");
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(file, p, { mode: 0o600 });
+    console.warn(`[admin] no ADMIN_PASSWORD in .env — generated a random bootstrap password: ${p}`);
+    console.warn("[admin] it is stored in data/admin-bootstrap.txt (0600) — change it from /admin after login");
+  } catch { /* read-only fs: this boot's generated value only */ }
+  return p;
+}
 
 /* ---------------- password hashing (scrypt) ---------------- */
 
@@ -58,7 +80,7 @@ function readAdminFile(): AdminFile {
 export function checkAdminPassword(password: string): boolean {
   const override = readAdminFile().hash;
   if (override) return verifyPassword(password, override);
-  return password === DEFAULT_ADMIN_PASSWORD;
+  return password === bootstrapPassword();
 }
 
 /** True when the admin has set a custom password (vs the .env bootstrap). */
@@ -85,7 +107,8 @@ export function setAdminPassword(password: string): { ok: boolean; error?: strin
     const line = `ADMIN_PASSWORD=${password}`;
     if (/^ADMIN_PASSWORD=.*$/m.test(env)) env = env.replace(/^ADMIN_PASSWORD=.*$/m, line);
     else env = `${env.trim()}\n${line}\n`;
-    fs.writeFileSync(envPath, env);
+    // 0600 — this file holds the admin password in plaintext
+    fs.writeFileSync(envPath, env, { mode: 0o600 });
   } catch { /* noop */ }
   return { ok: true };
 }

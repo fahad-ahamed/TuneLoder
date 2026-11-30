@@ -61,7 +61,7 @@ export { AUDIO_CACHE_DIR };
 const CACHE_CAP_BYTES =
   Math.max(1, Number(process.env.AUDIO_CACHE_GB) || 8) * 1024 * 1024 * 1024;
 
-const YTDLP_BIN = process.env.YTDLP_BIN || "/home/z/.venv/bin/yt-dlp";
+const YTDLP_BIN = process.env.YTDLP_BIN || "yt-dlp";
 const FFMPEG_BIN = process.env.FFMPEG_BIN || "/usr/bin/ffmpeg";
 /** JS challenge runtime for yt-dlp (needs node ≥22; containers may bundle one → "node:/path/to/dir") */
 const JS_RUNTIME = process.env.YTDLP_JS_RUNTIME || "node";
@@ -87,7 +87,10 @@ export function maxConcurrency(): number {
 
 export function engineQueueInfo(): { running: number; waiting: number; max: number } {
   const g = gate();
-  return { running: g.running, waiting: g.queue.length, max: g.max };
+  // jobs parked in withGate wait via waitOrCancel polling, NOT in a queue —
+  // the honest waiting count is in-flight minus actually-running (the old
+  // `g.queue.length` was always 0, so /admin and the bot's /status lied)
+  return { running: g.running, waiting: Math.max(0, inFlightCount() - g.running), max: g.max };
 }
 
 /* ------------------------------------------------------------------ */
@@ -344,11 +347,11 @@ export function parseYouTubeUrl(raw: string): { videoId: string | null; playlist
 /* engine gate — serialize yt-dlp children (rate-limit friendliness)    */
 /* ------------------------------------------------------------------ */
 
-type Gate = { running: number; queue: Array<() => void>; max: number; lastRunEnd: number };
+type Gate = { running: number; max: number; lastRunEnd: number };
 const gGate = globalThis as unknown as { __tlGate?: Gate };
 function gate(): Gate {
   if (!gGate.__tlGate) {
-    gGate.__tlGate = { running: 0, queue: [], max: maxConcurrency(), lastRunEnd: 0 };
+    gGate.__tlGate = { running: 0, max: maxConcurrency(), lastRunEnd: 0 };
   }
   const g = gGate.__tlGate;
   g.max = maxConcurrency(); // live: dashboard changes apply to the very next run
@@ -382,8 +385,6 @@ async function withGate<T>(key: string | null, fn: () => Promise<T>): Promise<T>
   } finally {
     g.running--;
     g.lastRunEnd = Date.now();
-    const next = g.queue.shift();
-    if (next) next();
   }
 }
 
@@ -488,6 +489,11 @@ function runYtDlp(
       // streaming (yt-dlp #12482) — used when the web client returns empty
       // formats for a logged-in session
       ...(cookieAlt ? ["--extractor-args", "youtube:player_client=web_creator,tv_embedded,mweb"] : []),
+      // optional egress proxy (admin setting) — the escape hatch when YouTube
+      // flags this server's IP so hard that even cookie sessions get empty
+      // formats (every player client 403s). Read fresh per run: saving in the
+      // admin panel applies to the very next download, no restart
+      ...(getSettings().proxyUrl ? ["--proxy", getSettings().proxyUrl] : []),
       "--force-ipv4",
       "--no-warnings",
       "--no-playlist",

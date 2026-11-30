@@ -19,6 +19,7 @@
 import { spawn } from "child_process";
 import fs from "fs";
 import { engineBinaries, JS_RUNTIME } from "./providers";
+import { getSettings } from "./settings";
 
 /** ultra-stable probe videos (BaW_jenozKc was removed by YouTube — retired) */
 const PROBE_VIDEOS = ["jNQXAC9IVRw", "dQw4w9WgXcQ"];
@@ -79,6 +80,10 @@ function probeOnce(videoId: string, cookieFile: string, timeoutMs: number, extra
       "--socket-timeout", "15",
       "--retries", "1",
       "--extractor-retries", "1",
+      // probe through the same egress the downloads actually use — a verdict
+      // measured on the bare datacenter IP would lie when the engine itself
+      // sails through the admin's proxy (e.g. Cloudflare WARP)
+      ...(getSettings().proxyUrl ? ["--proxy", getSettings().proxyUrl] : []),
       ...extraArgs,
       "--print", "%(title)s|%(duration)s",
       `https://www.youtube.com/watch?v=${videoId}`,

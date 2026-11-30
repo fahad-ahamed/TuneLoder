@@ -1,0 +1,12 @@
+[Unit]
+Description=TuneLoad tunnel watchdog - auto egress rotation (WARP <-> direct)
+After=network-online.target warp-svc.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /root/tunnelwatch.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

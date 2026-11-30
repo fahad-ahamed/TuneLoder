@@ -1,0 +1,27 @@
+# dependencies / build
+node_modules/
+.next/
+out/
+build/
+
+# runtime data (cookies, cache, bot state — NEVER commit)
+data/
+.tmp-downloads/
+bin/
+*.log
+dev.log
+server.log
+pot-server.log
+
+# secrets
+.env
+.env.local
+.env*.local
+
+# misc
+tsconfig.tsbuildinfo
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+*.tar.gz
+*.zip

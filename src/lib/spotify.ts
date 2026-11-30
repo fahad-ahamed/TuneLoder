@@ -20,11 +20,15 @@
 import fs from "fs";
 import path from "path";
 import { spawn } from "child_process";
+import { getSettings } from "./ytd/settings";
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
-const YTDLP_BIN = process.env.YTDLP_BIN || "/home/z/.venv/bin/yt-dlp";
-const DATA_DIR = path.join(process.cwd(), "data");
+const YTDLP_BIN = process.env.YTDLP_BIN || "yt-dlp";
+// TL_APP_DIR beats cwd — Next standalone chdir()s into .next/standalone, so a
+// cwd-based data dir would scatter spotify-cookie.json across every deploy
+// (same rule as providers.ts / admin.ts / cleanup.ts)
+const DATA_DIR = path.join(process.env.TL_APP_DIR || process.cwd(), "data");
 const COOKIE_FILE = path.join(DATA_DIR, "spotify-cookie.json");
 const MAX_LIST_TRACKS = 200;
 
@@ -69,7 +73,8 @@ export function getSpotifyCookie(): string | null {
 export function saveSpotifyCookie(cookie: string): boolean {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const clean = cookie.trim();
-  fs.writeFileSync(COOKIE_FILE, JSON.stringify({ cookie: clean, updated: new Date().toISOString() }));
+  // 0600 — sp_dc is a live session token for the admin's Spotify account
+  fs.writeFileSync(COOKIE_FILE, JSON.stringify({ cookie: clean, updated: new Date().toISOString() }), { mode: 0o600 });
   return !!clean;
 }
 
@@ -342,6 +347,10 @@ export function matchOnYouTube(query: string, timeoutMs = 30_000): Promise<YtMat
       "--no-playlist",
       "--socket-timeout",
       "15",
+      // honor the admin's egress proxy (engine-wide escape hatch) — without it
+      // YouTube-matching died on a flagged datacenter IP while every download
+      // itself sailed through the proxy
+      ...(getSettings().proxyUrl ? ["--proxy", getSettings().proxyUrl] : []),
     ];
     let out = "";
     let settled = false;

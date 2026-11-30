@@ -50,9 +50,20 @@ function tokenConfigured(): boolean {
   }
 }
 
+const LOG_ROTATE_BYTES = 5 * 1024 * 1024; // rotate tgbot.log at 5 MB (keep .1)
+
 function spawnBot() {
   if (!fs.existsSync(BOT_SCRIPT)) return;
   fs.mkdirSync(DATA_DIR, { recursive: true });
+  // log rotation: stdout of every spawn appends to LOG_FILE — without a cap it
+  // grows forever. Rotate at spawn time (the supervisor re-spawns on restarts,
+  // and a manual engine restart also rotates). Keep one previous file.
+  try {
+    if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size >= LOG_ROTATE_BYTES) {
+      fs.rmSync(`${LOG_FILE}.1`, { force: true });
+      fs.renameSync(LOG_FILE, `${LOG_FILE}.1`);
+    }
+  } catch { /* rotation is best-effort */ }
   const s = sup();
   const log = fs.openSync(LOG_FILE, "a");
   const child = spawn(process.execPath, [BOT_SCRIPT], {

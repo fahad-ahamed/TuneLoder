@@ -30,6 +30,8 @@ export type AuthSettings = {
 
 export type EngineSettings = {
   maxConcurrency: number; // 0 = auto
+  botParallel: number; // bot queue workers (1-4; default 2)
+  proxyUrl: string; // yt-dlp --proxy ("" = off) — escape hatch when YouTube flags the VPS IP
   runGapMs: number;
   autoPrefetchPlaylist: boolean;
   delivery: "blob" | "native";
@@ -39,6 +41,8 @@ export type EngineSettings = {
 
 const DEFAULTS: EngineSettings = {
   maxConcurrency: 0,
+  botParallel: 2, // hides Telegram upload time behind the next download; 1GB RAM-safe
+  proxyUrl: "",
   runGapMs: 250,
   autoPrefetchPlaylist: true, // server pre-prepares tracks → click lands on the cache (~1s)
   delivery: "blob",
@@ -64,6 +68,8 @@ export function getSettings(): EngineSettings {
   const a = (s.auth ?? {}) as Partial<AuthSettings>;
   return {
     maxConcurrency: clampInt(s.maxConcurrency, 0, 16, DEFAULTS.maxConcurrency),
+    botParallel: clampInt(s.botParallel, 1, 4, DEFAULTS.botParallel),
+    proxyUrl: typeof s.proxyUrl === "string" ? s.proxyUrl.trim().slice(0, 300) : "",
     runGapMs: clampInt(s.runGapMs, 0, 10_000, DEFAULTS.runGapMs),
     autoPrefetchPlaylist: s.autoPrefetchPlaylist !== false,
     delivery: s.delivery === "native" ? "native" : "blob",

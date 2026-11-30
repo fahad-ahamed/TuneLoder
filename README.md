@@ -5,6 +5,22 @@ auto-switch**, **Telegram bot downloads** (button-driven, zero typing), an
 **admin control room** and **server auto-clean**, built like the popular
 "ytdown.to"-style server-side downloaders.
 
+## What's new — 2026-11-30
+
+- 🧊 **Queue-panel duplication fixed**: the bot's live status panel is now
+  pinned to the bottom of the chat via a *shared in-flight send* — parallel
+  workers can no longer each fire their own copy (the "double/triple SMS"
+  bug: identical panels, all but one frozen forever).
+- 🚦 **Telegram flood-control hardened**: rate limits that arrive wrapped as
+  `400 Bad Request: too Many Requests: retry after N` (not just HTTP 429) are
+  now detected, honored (`retry_after` wait, up to 4 attempts), and a **500 ms
+  global audio-send pacer** prevents tripping the per-chat media flood window
+  during 20-track batches. A failed batch track is a thing of the past.
+- 🛰 **Tunnel open-sourced**: the WARP egress tunnel + TunnelWatch watchdog now
+  live in [`tunnel/`](tunnel/) with a full connect guide.
+- 🎛 **`/api/internal-config`**: the bot reads `botParallel` live from the
+  admin settings (1–4 parallel sends), no restart.
+
 ## Features
 
 - ⚡ **Speed-first engine** (no PO-token server, no third-party mirror proxies):
@@ -34,7 +50,7 @@ auto-switch**, **Telegram bot downloads** (button-driven, zero typing), an
   by default), and **download delivery**: Blob (classic on-page save) or
   **Native** (the browser's own download-manager UI handles the file — feels
   like any other downloader).
-- 🤖 **Telegram bot (@ytdownloader247_bot)**: everything through BUTTONS — quality
+- 🤖 **Telegram bot**: everything through BUTTONS — quality
   (320/256/192/128), **Download mode** button (🤖 Auto = asks per link · ✋ Manual
   = any link you send downloads INSTANTLY at the saved quality — no confirmations),
   playlist track picker (paged, tap-to-select ✓, All), **live progress edits**
@@ -135,6 +151,22 @@ paste link → /api/info     (oEmbed + RSS + innertube "next" panel → full tra
 | `GET/POST/DELETE /api/telegram` | Bot lifecycle (admin-gated) |
 | `POST /api/fetch-audio` | Internal: bot fetches MP3 by path |
 
+## Tunnel — YouTube-proof egress (Cloudflare WARP + TunnelWatch)
+
+Datacenter IPs get bot-flagged by YouTube; the server routes yt-dlp through a
+local **Cloudflare WARP proxy** (`socks5://127.0.0.1:40000`) and a watchdog
+(**TunnelWatch**) probes every 3 minutes: WARP healthy → stay on WARP;
+WARP flagged 2× → automatic **direct fallback**; identity burned 3× → automatic
+**WARP rotation** (fresh egress IP, 30-min cooldown); healthy WARP → automatic
+switch back. No restarts — the engine re-reads the config on every spawn.
+
+```bash
+# connect (exact install steps + policy table in tunnel/README.md):
+warp-cli --accept-tos registration new && warp-cli --accept-tos mode proxy && warp-cli --accept-tos connect
+sudo cp tunnel/tunnelwatch.py /root/ && sudo cp tunnel/tunnelwatch.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now tunnelwatch
+```
+
 ## Deployment (AWS EC2 Ubuntu / any VPS)
 
 Plain Node.js app — no platform lock-in, no RAM cap, no forced reverse proxy.
@@ -146,6 +178,8 @@ sudo bash scripts/setup-ubuntu.sh
 
 The script installs Node 22 + yt-dlp (+ EJS solver) + ffmpeg, builds the app and
 registers `tuneload.service` (systemd: starts on boot, auto-restarts on crash).
+For YouTube-blocked datacenter IPs, connect the WARP tunnel next — see
+**[tunnel/README.md](tunnel/README.md)**.
 Full step-by-step guide (EC2 setup, security group, Telegram bot, port 80/443):
 **[DEPLOY.md](DEPLOY.md)**.
 

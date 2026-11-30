@@ -33,6 +33,26 @@ export async function POST(req: NextRequest) {
     }
     patch.maxConcurrency = n;
   }
+  if (body.botParallel !== undefined) {
+    const n = Number(body.botParallel);
+    // 1-4; the bot's queue reads this via /api/internal-config at each queue run
+    if (!Number.isInteger(n) || n < 1 || n > 4) {
+      return NextResponse.json({ error: "botParallel must be 1-4" }, { status: 400 });
+    }
+    patch.botParallel = n;
+  }
+  if (body.proxyUrl !== undefined) {
+    const p = String(body.proxyUrl ?? "").trim().slice(0, 300);
+    // "" clears; otherwise only real proxy schemes — typos would silently
+    // break every download
+    if (p && !/^(https?|socks4|socks5|h2):\/\//i.test(p)) {
+      return NextResponse.json(
+        { error: "proxyUrl must start with http://, https://, socks4://, socks5:// (or be empty)" },
+        { status: 400 },
+      );
+    }
+    patch.proxyUrl = p;
+  }
   if (body.runGapMs !== undefined) {
     const n = Number(body.runGapMs);
     // keep in sync with settings.ts clamp (0-10000)

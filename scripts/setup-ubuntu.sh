@@ -45,8 +45,6 @@ else
 fi
 
 echo "==> [5/7] Install dependencies + production build"
-# zip extraction can drop the execute bit — systemd needs it on start.sh (203/EXEC)
-chmod +x scripts/*.sh scripts/*.mjs 2>/dev/null || true
 npm install --no-audit --no-fund
 npm run build
 

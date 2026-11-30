@@ -22,19 +22,30 @@ function botUsername(): string | null {
 export async function GET() {
   const { ytdlp, ffmpeg } = engineBinaries();
 
-  const check = (bin: string, args: string[]) =>
-    new Promise<boolean>((resolve) => {
-      import("child_process").then(({ execFile }) => {
-        execFile(bin, args, { timeout: 8000 }, (err, stdout) => {
-          resolve(!err && String(stdout).length > 0);
+  // binary version checks cost ~300ms per call (execFile × 2) and this endpoint
+  // is polled by the site (20s) and the dashboard (30s) — cache the verdict for
+  // 60s; a binary swap mid-minute is irrelevant for the health badge
+  const g = globalThis as unknown as { __tlBinCheck?: { at: number; ffmpeg: boolean; ytdlp: boolean } };
+  let ffmpegOk: boolean;
+  let ytdlpOk: boolean;
+  if (g.__tlBinCheck && Date.now() - g.__tlBinCheck.at < 60_000) {
+    ffmpegOk = g.__tlBinCheck.ffmpeg;
+    ytdlpOk = g.__tlBinCheck.ytdlp;
+  } else {
+    const check = (bin: string, args: string[]) =>
+      new Promise<boolean>((resolve) => {
+        import("child_process").then(({ execFile }) => {
+          execFile(bin, args, { timeout: 8000 }, (err, stdout) => {
+            resolve(!err && String(stdout).length > 0);
+          });
         });
       });
-    });
-
-  const [ffmpegOk, ytdlpOk] = await Promise.all([
-    check(ffmpeg, ["-version"]),
-    check(ytdlp, ["--version"]),
-  ]);
+    [ffmpegOk, ytdlpOk] = await Promise.all([
+      check(ffmpeg, ["-version"]),
+      check(ytdlp, ["--version"]),
+    ]);
+    g.__tlBinCheck = { at: Date.now(), ffmpeg: ffmpegOk, ytdlp: ytdlpOk };
+  }
 
   return NextResponse.json({
     ffmpeg: ffmpegOk,

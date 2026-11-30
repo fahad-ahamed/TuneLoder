@@ -27,6 +27,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import http from "node:http";
 import { execFile } from "node:child_process";
 
 // TL_APP_DIR beats cwd — Next standalone chdir()s into .next/standalone (see providers.ts)
@@ -263,8 +264,20 @@ export function realDeps(token) {
       const j = await r.json().catch(() => ({ ok: false, description: `HTTP ${r.status}` }));
       if (TG_DEBUG) log(`tgCall ${method} → ${r.ok ? "ok" : `FAIL (${j.description ?? r.status})`} in ${Date.now() - t0}ms`);
       if (!j.ok) {
-        const ra = Number(j.parameters?.retry_after) || 0;
-        if ((j.error_code === 429 || ra > 0) && attempt < MAX_ATTEMPTS) {
+        // Telegram doesn't always wrap flood control in HTTP 429: it also
+        // arrives as error_code 400 with "Too Many Requests: retry after N"
+        // in the description (seen 2026-11-30: sendAudio → "Bad Request: too
+        // Many Requests: retry after 8" → 19/20 sent, 1 dropped as failed).
+        // Parse the description too and treat any "Too Many Requests" as a
+        // rate limit, with or without a retry_after parameter.
+        const desc = String(j.description ?? "");
+        const ra =
+          Number(j.parameters?.retry_after) ||
+          Number(desc.match(/retry after (\d+)/i)?.[1]) ||
+          0;
+        const rateLimited =
+          j.error_code === 429 || ra > 0 || /too many requests/i.test(desc);
+        if (rateLimited && attempt < MAX_ATTEMPTS) {
           const wait = Math.min(20, ra || 2) * 1000 + 250;
           log(`tg ${method}: rate limited — retry ${attempt + 1}/${MAX_ATTEMPTS} in ${Math.round(wait / 100) / 10}s`);
           await sleep(wait);
@@ -285,19 +298,34 @@ export function realDeps(token) {
     }
   };
 
+  // GLOBAL audio-upload pacer: Telegram's per-chat media flood window is
+  // ~1 upload/s sustained — a 20-track batch fired back-to-back trips
+  // "Too Many Requests: retry after 8" mid-batch (2026-11-30: 19/20 sent,
+  // 1 failed). Keep a minimum gap between consecutive audio uploads across
+  // ALL chats (each run already chains its own sends; two chats at once
+  // still interleave here). The retry_after honoring in tgFetch stays as
+  // the second line of defense.
+  const AUDIO_SEND_GAP_MS = 500;
+  let audioPace = Promise.resolve();
+
   return {
     tgCall: async (method, params) => tgFetch(method, params),
 
-    sendAudio: async (chatId, filePath, meta) => {
-      const buf = fs.readFileSync(filePath);
-      const fd = new FormData();
-      fd.append("chat_id", String(chatId));
-      fd.append("audio", new Blob([buf], { type: "audio/mpeg" }), meta.filename);
-      if (meta.title) fd.append("title", String(meta.title).slice(0, 64));
-      if (meta.author) fd.append("performer", String(meta.author).slice(0, 64));
-      const caption = `${meta.title}${meta.part ? ` · ${meta.part}` : ""} · ${meta.bitrate}kbps · TuneLoad`;
-      fd.append("caption", caption.slice(0, 900));
-      return tgFetch("sendAudio", { chat_id: String(chatId) }, fd);
+    sendAudio: (chatId, filePath, meta) => {
+      const go = audioPace.then(async () => {
+        await sleep(AUDIO_SEND_GAP_MS);
+        const buf = fs.readFileSync(filePath);
+        const fd = new FormData();
+        fd.append("chat_id", String(chatId));
+        fd.append("audio", new Blob([buf], { type: "audio/mpeg" }), meta.filename);
+        if (meta.title) fd.append("title", String(meta.title).slice(0, 64));
+        if (meta.author) fd.append("performer", String(meta.author).slice(0, 64));
+        const caption = `${meta.title}${meta.part ? ` · ${meta.part}` : ""} · ${meta.bitrate}kbps · TuneLoad`;
+        fd.append("caption", caption.slice(0, 900));
+        return tgFetch("sendAudio", { chat_id: String(chatId) }, fd);
+      });
+      audioPace = go.then(() => {}, () => {}); // a failed send must not stall the pacer
+      return go;
     },
 
     api: async (route, body) => {
@@ -312,12 +340,26 @@ export function realDeps(token) {
       // route-aware timeout + one retry: a hung engine request must never wedge
       // the bot (fetch-audio legitimately runs minutes; everything else is fast)
       const isLong = route.includes("fetch-audio");
-      const timeoutMs = isLong ? 330_000 : 30_000;
+      // 660s > the engine's 600s per-run yt-dlp cap — one full slow run + its
+      // response must still fit inside the bot's window
+      const timeoutMs = isLong ? 660_000 : 30_000;
       const DEBUG = process.env.TG_DEBUG === "1";
       const attempt = async (n) => {
         const t0 = Date.now();
         try {
           if (DEBUG) log(`api → ${route} (try ${n})`);
+          if (isLong) {
+            // undici (global fetch) has a FIXED 300s headersTimeout that used to
+            // kill every fetch-audio the backlogged engine answered later than
+            // that — the logs show 467 downloads dying at exactly ~300.7s with
+            // "fetch failed". Raw node:http has no such cap, so the bot's own
+            // timeout is the only limit, same { ok, status, data } contract.
+            const res = await httpLong(`${API_BASE}${route}`, body, timeoutMs);
+            const ms = Date.now() - t0;
+            if (ms > 8_000) log(`slow api ${route}: ${ms}ms`);
+            else if (DEBUG) log(`api ← ${route} ${res.status} in ${ms}ms`);
+            return res;
+          }
           const r = await fetch(`${API_BASE}${route}`, { ...init, signal: AbortSignal.timeout(timeoutMs) });
           const data = await r.json().catch(() => ({}));
           const ms = Date.now() - t0;
@@ -357,6 +399,59 @@ function internalKeyHeaders() {
     if (j?.key) _internalKeyHeaders = { "x-internal-key": j.key };
   } catch { /* server creates it lazily — header missing until then */ }
   return _internalKeyHeaders ?? {};
+}
+
+/**
+ * Long POST to the engine over raw node:http. Global fetch (undici) enforces a
+ * fixed 300s headersTimeout no matter what AbortSignal says — every fetch-audio
+ * request the backlogged engine answered after 5 minutes died with
+ * "fetch failed" at ~300.7s (467 playlist tracks in data/tgbot.log). node:http
+ * has no such cap; req.setTimeout() below is socket-inactivity based and the
+ * engine sends nothing until it finishes, so `timeoutMs` (the BOT's choice)
+ * is the only limit. Resolves — never rejects — with the same shape the
+ * fetch path returns: { ok, status, data }.
+ */
+function httpLong(url, body, timeoutMs) {
+  return new Promise((resolve) => {
+    try {
+      const u = new URL(url);
+      const payload = JSON.stringify(body ?? {});
+      const req = http.request(
+        {
+          hostname: u.hostname,
+          port: u.port || 80,
+          path: u.pathname + u.search,
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...internalKeyHeaders(),
+            "Content-Length": Buffer.byteLength(payload),
+          },
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => {
+            let data = {};
+            try { data = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* keep {} */ }
+            resolve({
+              ok: res.statusCode >= 200 && res.statusCode < 300,
+              status: res.statusCode ?? 0,
+              data,
+            });
+          });
+        }
+      );
+      req.setTimeout(timeoutMs, () => req.destroy(new Error(`timeout after ${timeoutMs}ms`)));
+      req.on("error", (e) =>
+        resolve({ ok: false, status: 0, data: { error: `engine unreachable: ${e.message}` } })
+      );
+      req.write(payload);
+      req.end();
+    } catch (e) {
+      resolve({ ok: false, status: 0, data: { error: `engine unreachable: ${e.message}` } });
+    }
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -603,14 +698,19 @@ export function createBot(deps) {
   }
 
   async function runQueue(chatId, sess) {
-    // parallelism = the admin's "downloads at once" (engine gate max). The old
-    // bot ignored it and ran exactly one track at a time.
-    let conc = 1;
+    // Bot queue parallelism — admin-controlled ("Engine settings → botParallel",
+    // read fresh at every queue run via /api/internal-config; engine asleep → 2).
+    // HISTORY: this used to be hardcoded 1 — naive parallel workers on the 1GB
+    // VPS caused swap-thrash + engine timeouts ("engine unreachable"). 2 is the
+    // safe default: it hides the sequential Telegram send of track N behind the
+    // download+encode of track N+1 without multiplying engine load. The engine
+    // keeps its own maxConcurrency gate regardless of this value.
+    let conc = 2;
     try {
-      const r = await deps.api("/api/status");
-      const m = r?.data?.queue?.max;
-      if (Number.isFinite(m) && m >= 1) conc = Math.max(1, Math.min(8, Math.floor(m)));
-    } catch { /* engine unreachable → 1 */ }
+      const cfg = await deps.api("/api/internal-config");
+      const n = Number(cfg?.data?.botParallel);
+      if (Number.isInteger(n) && n >= 1 && n <= 4) conc = n;
+    } catch { /* engine unreachable → safe default */ }
 
     const failed = [];
     const skipped = [];
@@ -636,17 +736,32 @@ export function createBot(deps) {
       return `⬇ Queue — ✅ ${done} done · ▶ ${live.size} running · ⏳ ${sess.queue.length} waiting\n\n${lines.join("\n\n") || "…"}`;
     };
 
+    // ONE shared in-flight send: parallel workers + the progress poller all
+    // await the SAME promise instead of each firing their own sendMessage.
+    // Bug history: two workers finishing near-simultaneously both saw
+    // statusMsgId === null and each sent its own "⬇ Queue" panel — the loser
+    // was orphaned (never edited again) and sat in the chat as a frozen
+    // duplicate. With N parallel sends the user got double/triple panels.
+    let statusMsgPromise = null;
     const ensureStatusMsg = async () => {
       if (statusMsgId) return statusMsgId;
-      const m = await deps
-        .tgCall("sendMessage", {
-          chat_id: chatId,
-          text: renderText(),
-          reply_markup: kb([[B("🛑 Cancel all", "cancel")]]),
-        })
-        .catch(() => null);
-      statusMsgId = m?.message_id ?? null;
-      return statusMsgId;
+      if (!statusMsgPromise) {
+        statusMsgPromise = deps
+          .tgCall("sendMessage", {
+            chat_id: chatId,
+            text: renderText(),
+            reply_markup: kb([[B("🛑 Cancel all", "cancel")]]),
+          })
+          .then((m) => {
+            statusMsgId = m?.message_id ?? null;
+            return statusMsgId;
+          })
+          .catch(() => null)
+          .finally(() => {
+            statusMsgPromise = null;
+          });
+      }
+      return statusMsgPromise;
     };
 
     // ONE poller for the whole run: refreshes every active job's engine
@@ -706,8 +821,26 @@ export function createBot(deps) {
             const mine = sendChain.then(() => deliverFile(chatId, sess, res, job));
             sendChain = mine.then(() => {}, () => {});
             const sentOk = await mine;
-            if (sentOk === true) done++;
-            else failed.push({ track: job.track, quality: job.quality, error: String(sentOk).slice(0, 160) });
+            if (sentOk === true) {
+              done++;
+              // PIN the live status at the BOTTOM: the delivered audio just
+              // landed BELOW the current status message, so delete + re-send
+              // it — the fresh copy is last in the chat again (without this,
+              // the status block drifts up as files pile in beneath it)
+              live.delete(key); // drop the delivered row before re-pinning
+              if (statusMsgId) {
+                // capture + null BEFORE the async delete: a second worker
+                // finishing right now must not edit/delete this dying message
+                // or re-send against the stale id
+                const mid = statusMsgId;
+                statusMsgId = null;
+                deps.tgCall("deleteMessage", { chat_id: chatId, message_id: mid }).catch(() => {});
+                editChains.delete(`${chatId}:${mid}`);
+              }
+              await ensureStatusMsg();
+            } else {
+              failed.push({ track: job.track, quality: job.quality, error: String(sentOk).slice(0, 160) });
+            }
           }
         } finally {
           sess.actives.delete(key);
@@ -717,7 +850,39 @@ export function createBot(deps) {
       }
     };
 
-    await Promise.all(Array.from({ length: Math.max(1, Math.min(conc, 8)) }, () => worker()));
+    // SUPERVISOR: keep up to `conc` workers alive while there is work. Bug
+    // history: a playlist landing MID-RUN (pump() early-returns on runActive)
+    // was drained by the LONE surviving worker of the earlier near-empty queue
+    // — the other workers had already exited on empty queue — so a 100-track
+    // playlist showed "▶ 1 running" for hours (log: 14:13 single video →
+    // 14:15 playlist lands → 14:18 solo drain begins). The supervisor tops
+    // workers back up the moment new queue items appear, and re-reads
+    // botParallel on top-ups so admin changes apply to a still-running run.
+    let alive = 0;
+    const spawnWorker = () => {
+      alive++;
+      worker().finally(() => {
+        alive--;
+      });
+    };
+    for (let i = 0; i < conc; i++) spawnWorker();
+    let concReadAt = 0;
+    for (;;) {
+      if (sess.cancelRequested) break;
+      if (alive < conc && sess.queue.length > 0) {
+        if (Date.now() - concReadAt > 30_000) {
+          try {
+            const cfg = await deps.api("/api/internal-config");
+            const n = Number(cfg?.data?.botParallel);
+            if (Number.isInteger(n) && n >= 1 && n <= 4) conc = n;
+          } catch { /* keep the last known good value */ }
+          concReadAt = Date.now();
+        }
+        while (alive < conc) spawnWorker();
+      }
+      if (alive === 0 && sess.queue.length === 0) break;
+      await sleep(700);
+    }
 
     // wait for the last sequential send to land before summarizing
     await sendChain.catch(() => {});
@@ -728,16 +893,25 @@ export function createBot(deps) {
     const skippedAll = [...skipped, ...rest];
     sess.cancelRequested = false;
 
+    // summaries go out as a FRESH message at the very bottom (after the last
+    // delivered file): the old status block above them is deleted first, so
+    // the auto-clean notice ends up last in the chat, not buried mid-scroll
+    const closeStatus = () => {
+      if (statusMsgId) {
+        deps.tgCall("deleteMessage", { chat_id: chatId, message_id: statusMsgId }).catch(() => {});
+        editChains.delete(`${chatId}:${statusMsgId}`);
+        statusMsgId = null;
+      }
+    };
+
     if (sess.cancelWasUser) {
       sess.cancelWasUser = false;
       let summary = `✖ Cancelled — ${done} sent, ${failed.length + skippedAll.length} skipped.`;
       if (skippedAll.length) {
         summary += `\n\nSkipped:\n${skippedAll.map((j) => `• ${j.track.title.slice(0, 60)}`).join("\n").slice(0, 3000)}`;
       }
-      // keyboard CLEARED — the old summary left a dead "🛑 Cancel all" button
-      // whose tap skipped a whole future queue ("0 sent, 1 skipped")
-      if (statusMsgId) await coalescedEdit(chatId, statusMsgId, summary, kb([]), { force: true });
-      else await send(chatId, summary);
+      closeStatus();
+      await send(chatId, summary);
       return;
     }
 
@@ -749,16 +923,11 @@ export function createBot(deps) {
         .join("\n");
       const text = `⚠️ ${done}/${done + failed.length + skippedAll.length} sent — ${failed.length} failed:\n${errLines}${failed.length > 8 ? `\n… +${failed.length - 8} more` : ""}`;
       const markup = kb([[B(`🔁 Retry ${failed.length} failed`, "retry")]]);
-      if (statusMsgId) await coalescedEdit(chatId, statusMsgId, text, markup, { force: true });
-      else await send(chatId, text, { reply_markup: markup });
+      closeStatus();
+      await send(chatId, text, { reply_markup: markup });
     } else if (statusMsgId) {
-      await coalescedEdit(
-        chatId,
-        statusMsgId,
-        `✅ All done — ${done}/${done} sent · server copies auto-deleted.`,
-        kb([]), // keyboard cleared
-        { force: true }
-      );
+      closeStatus();
+      await send(chatId, `✅ All done — ${done}/${done} sent · server copies auto-deleted.`);
     } else if (done > 0) {
       await send(chatId, `✅ All done — ${done} sent`);
     }
@@ -1327,6 +1496,16 @@ async function main() {
         }
       } else if (code === 409) {
         process.exit(1); // genuine duplicate poller — lock/sweep owns this case
+      }
+      if (code === 429) {
+        // honor Telegram's retry_after — blind 3s retries deepen the flood
+        // window (seen 2026-11-28: 429 × 2 + Bad Gateway storm at 23:45)
+        const ra =
+          Number(res?.parameters?.retry_after) ||
+          Number(String(desc).match(/retry after (\d+)/i)?.[1]) ||
+          5;
+        await sleep((ra + 1) * 1000);
+        continue;
       }
       await sleep(3000);
       continue;
