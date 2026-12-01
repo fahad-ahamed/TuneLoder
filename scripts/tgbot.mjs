@@ -939,6 +939,14 @@ export function createBot(deps) {
     }
   }
 
+  // Same song twice in one playlist (or two chats at once): the engine's
+  // cache dedupes per videoId+bitrate, so parallel fetches receive the SAME
+  // on-disk path — the first job's removeFile() then deletes the file under
+  // the second job's copyFileSync → ENOENT (seen 2026-12-01: "90/93 sent —
+  // 3 failed", duplicate OST tracks in a 93-track list). Fix: serialize
+  // same-key fetches here AND self-heal vanished files with one re-fetch.
+  const fetchInflight = new Map();
+
   /**
    * Download one track via the engine (fetch-audio). Does NOT send — sending
    * is sequentialized in the queue runner. Returns "cancelled" | error-string
@@ -946,29 +954,64 @@ export function createBot(deps) {
    */
   async function fetchTrack(sess, job) {
     const key = `${job.track.videoId}:${job.quality}`;
-    try {
-      const res = await deps.api("/api/fetch-audio", {
-        videoId: job.track.videoId,
-        bitrate: job.quality,
-        title: job.track.title,
-        author: job.track.author,
-      });
-      if (!res.ok) {
-        if (res.data?.cancelled || /cancel/i.test(String(res.data?.error))) return "cancelled";
-        throw new Error(res.data?.hint || res.data?.error || `HTTP ${res.status}`);
+    while (fetchInflight.has(key)) {
+      try { await fetchInflight.get(key); } catch { /* predecessor failed — try our own fetch */ }
+    }
+    const run = (async () => {
+      try {
+        const params = () => ({
+          videoId: job.track.videoId,
+          bitrate: job.quality,
+          title: job.track.title,
+          author: job.track.author,
+        });
+        const res = await deps.api("/api/fetch-audio", params());
+        if (!res.ok) {
+          if (res.data?.cancelled || /cancel/i.test(String(res.data?.error))) return "cancelled";
+          throw new Error(res.data?.hint || res.data?.error || `HTTP ${res.status}`);
+        }
+        let { path: file, filename, bitrate } = res.data;
+        let tmpDir = null;
+        let privateFile;
+        try {
+          // MULTI-USER: the engine may hand the SAME cached file to several
+          // chats (dedupe per videoId+bitrate). The first chat that finishes
+          // deletes the server copy — the next chat would then send a vanished
+          // file. So every job works on its OWN temp copy in its OWN directory,
+          // deleted after send.
+          tmpDir = fs.mkdtempSync(path.join(path.dirname(file), "job-"));
+          privateFile = path.join(tmpDir, filename.replace(/[\\/:*?"<>|]+/g, "_"));
+          fs.copyFileSync(file, privateFile);
+        } catch (e) {
+          // ENOENT here = the engine's copy vanished between its own existsSync
+          // and our copy (a same-song job's removeFile landed first, or the
+          // sweeper timer fired). One clean re-fetch heals every variant:
+          // cache miss → fresh download → fresh path.
+          try { if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* noop */ }
+          deps.log(`fetchTrack ${key}: engine copy vanished (${String(e.message).slice(0, 80)}) — re-fetching`);
+          await sleep(1000);
+          const retry = await deps.api("/api/fetch-audio", params());
+          if (!retry.ok) {
+            if (retry.data?.cancelled || /cancel/i.test(String(retry.data?.error))) return "cancelled";
+            throw new Error(`re-fetch after vanished file failed: ${retry.data?.hint || retry.data?.error || `HTTP ${retry.status}`}`);
+          }
+          ({ path: file, filename, bitrate } = retry.data);
+          tmpDir = fs.mkdtempSync(path.join(path.dirname(file), "job-"));
+          privateFile = path.join(tmpDir, filename.replace(/[\\/:*?"<>|]+/g, "_"));
+          fs.copyFileSync(file, privateFile);
+        }
+        deps.removeFile(file); // auto-clean: engine cache copy released right away
+        return { file: privateFile, tmpDir, filename, bitrate };
+      } catch (e) {
+        deps.log(`fetchTrack ${job.track.videoId}:${job.quality} (${job.track.title}) failed: ${String(e.message).slice(0, 120)}`);
+        return String(e.message).slice(0, 160);
       }
-      const { path: file, filename, bitrate } = res.data;
-      // MULTI-USER: the engine may hand the SAME cached file to several chats
-      // (dedupe per videoId+bitrate). The first chat that finishes deletes the
-      // server copy — the next chat would then send a vanished file. So every
-      // job works on its OWN temp copy in its OWN directory, deleted after send.
-      const tmpDir = fs.mkdtempSync(path.join(path.dirname(file), "job-"));
-      const privateFile = path.join(tmpDir, filename.replace(/[\\/:*?"<>|]+/g, "_"));
-      fs.copyFileSync(file, privateFile);
-      deps.removeFile(file); // auto-clean: engine cache copy released right away
-      return { file: privateFile, tmpDir, filename, bitrate };
-    } catch (e) {
-      return String(e.message).slice(0, 160);
+    })();
+    fetchInflight.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (fetchInflight.get(key) === run) fetchInflight.delete(key);
     }
   }
 
