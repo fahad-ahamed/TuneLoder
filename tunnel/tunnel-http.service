@@ -1,0 +1,12 @@
+[Unit]
+Description=TuneLoad inbound HTTPS tunnel (cloudflared quick tunnel)
+After=network-online.target tuneload.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/cloudflared tunnel --url http://127.0.0.1:3000 --protocol http2 --no-autoupdate
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
