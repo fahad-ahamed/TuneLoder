@@ -850,6 +850,13 @@ export default function Home() {
   /* ---------------- paste ---------------- */
 
   const pasteFromClipboard = async () => {
+    // iOS rule: focus() only counts inside the RAW user gesture — any await
+    // before it invalidates the gesture and the keyboard/paste callout never
+    // appears (that was the "paste is blocked" bug, 2026-12-01). So focus and
+    // select FIRST, synchronously, then try the Clipboard API.
+    const el = inputRef.current;
+    el?.focus();
+    el?.select?.();
     try {
       const text = await navigator.clipboard.readText();
       if (text) {
@@ -858,12 +865,10 @@ export default function Home() {
       }
     } catch {
       // The programmatic Clipboard API only exists in secure contexts (https /
-      // localhost). Plain-HTTP hosts and most mobile browsers block it — focus
-      // and select the box so the OS long-press "Paste" menu takes over.
-      const el = inputRef.current;
-      el?.focus();
-      el?.select?.();
-      toast.error("Hold the box and tap Paste — the browser blocked auto-paste");
+      // localhost). Plain-HTTP hosts and most mobile browsers block it — the
+      // box is now focused + selected, so the OS long-press "Paste" menu takes
+      // over from here.
+      toast.error("Box-এ আঙুল চেপে ধরুন → Paste চাপুন (HTTP সাইটে browser auto-paste block করে — HTTPS URL-এ এক ট্যাপেই paste হয়)");
     }
   };
 
