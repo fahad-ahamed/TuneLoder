@@ -1,5 +1,37 @@
 # TuneLoder — Cleanup Log
 
+## 2026-12-01 — মরা YouTube match self-heal + match reliability
+
+**সমস্যা**: Spotify গান প্রতিটা একটা YouTube upload-এ match হয়ে ১৪ দিন ক্যাশে থাকে
+(`data/spotify-matches.json`)। Upload টা মরে গেলে (private/removed/age-restricted)
+বট ও ওয়েবসাইট **চিরকাল সেই একই মরা videoId**-তে ঠোক্কাম খায় — "Retry" বাটনও
+একই dead ID সার্ভ করে, তাই playlist-এর গানগুলো আর কখনো নামে না আর ব্যবহারকারীর
+কাছে অনুভূতি হয় "playlist দিলে ১-২টা track নামলো"। আজকের লগে প্রমাণ: Pal Pal
+(RLsYNh7GN-k) + Jhol (-WE_iBqLmMI) দুবার retry → একই ব্যর্থতা, অথচ একই মুহূর্তে
+fresh `ytsearch1:` আলাদা জীবন্ত upload দেয়। দ্বিতীয় গর্ত: ভারী সময়ে কিছু
+ytsearch সাময়িক ব্যর্থ হলে সেই গানগুলো সাইলেন্টলি বাদ পড়ে — ৫০ গানের
+playlist "২ matched" দেখায়।
+
+**করা হলো**:
+- `spotify.ts`: নতুন `forgetMatch(query)` — মরা match ক্যাশ থেকে মুছে দেয়।
+- **নতুন route `/api/spotify-rematch`** `{title, author, exclude}` — শুধু সেই
+  চেক করে যে dead videoId টা আসলেই ক্যাশে match করা ছিল (সাধারণ YouTube
+  লিংকের track = zero-cost অস্বীকার, কারণ তার "বিকল্প upload" ধারণাই নেই),
+  তারপর ক্যাশ ভেঙে **এখনই** নতুন match খোঁজে, নতুন videoId ক্যাশ করে ফেরত দেয়।
+- **বট self-heal** (`scripts/tgbot.mjs`): download failure-এর error যদি
+  private/removed/age-restricted-শ্রেণির হয় এবং track এখনো re-match না হয়ে
+  থাকলে → rematch API → নতুন ভিন্ন videoId পেলে job একবার re-queue (লুপ-নিয়ন্ত্রণ:
+  প্রতি track সর্বোচ্চ ১ বার, `__rematched` ফ্ল্যাগ)। নতুন ID-ও মরা হলে সাধারণ
+  failure — কোনো অসীম retry নেই।
+- **spotify-info retry pass**: প্রথম পাসে match-মিস হওয়া গানগুলোর একটা দ্বিতীয়
+  পাস চলে (একই pool) — সাময়িক নেটওয়ার্ক-ব্যর্থতা আর playlist ছোট করে না। মিস
+  আগের মতোই ক্যাশ হয় না।
+
+**পরীক্ষা**: নিয়ন্ত্রিত E2E — ক্যাশে log-প্রমাণিত মরা ID বসিয়ে rematch কল →
+`{"healed":true, videoId: <জীবন্ত নতুন>}` + dead ID ক্যাশ থেকে মুছে গেছে ✓;
+গেট টেস্ট (ক্যাশে-নেই track → zero-cost "not a cached match") ✓; Today's Top
+Hits (৫০ গান) → 50/50 matched ✓; বিল্ড কম্পাইল ✓, বট reconnect ✓।
+
 ## 2026-11-25 — YouTube datacenter-IP flag crisis + proxy escape hatch
 
 **সমস্যা**: রাতারাতি YouTube সার্ভারের IP (16.59.194.9) কে hard bot-flag করেছে —

@@ -72,6 +72,23 @@ export async function POST(req: NextRequest) {
     storeMatch(query, m?.videoId ?? null);
     return { meta: t, match: m };
   });
+
+  // one retry pass for the misses — a transient ytsearch failure (network
+  // blip, busy box) must not shrink a 50-song playlist down to "2 matched",
+  // which reads to the user as "playlist-এ মাত্র ১-২টা track detect করে"
+  // (complaint 2026-12-01). Misses stay uncached, so this is the only cost.
+  const misses = matched.filter((r) => !r.match);
+  if (misses.length) {
+    await mapPool(misses, MATCH_POOL, async (r) => {
+      const query = `${r.meta.author} ${r.meta.title} audio`.replace(/\s+/g, " ").trim();
+      const m = await matchOnYouTube(query);
+      if (m) {
+        storeMatch(query, m.videoId);
+        r.match = m;
+      }
+    });
+    flushMatchCache();
+  }
   flushMatchCache(); // best-effort — repeat requests must not re-search these
 
   const tracks = matched

@@ -463,6 +463,17 @@ export function storeMatch(query: string, videoId: string | null): void {
   matchCacheDirty = true;
 }
 
+/** drop a cached match — the matched upload died (private/removed) and the
+ *  next request must re-search YouTube instead of hitting the dead videoId
+ *  for 14 more days (self-heal for "playlist songs stop downloading") */
+export function forgetMatch(query: string): void {
+  const c = loadMatchCache();
+  if (c.delete(query)) {
+    matchCacheDirty = true;
+    persistMatchCache();
+  }
+}
+
 /** flush pending cache writes (call once after a matching batch) */
 export function flushMatchCache(): void {
   persistMatchCache();

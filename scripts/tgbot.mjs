@@ -818,6 +818,31 @@ export function createBot(deps) {
             break;
           }
           if (typeof res === "string") {
+            // SELF-HEAL (2026-12-01): Spotify-matched uploads die on YouTube
+            // (private/removed) and the 14-day match cache keeps serving the
+            // same dead videoId — Retry then fails identically forever and a
+            // playlist feels like "only one song came down". Ask the engine to
+            // forget that stale match, re-search YouTube NOW and re-queue this
+            // job once with the fresh upload. Tracks that never came from a
+            // Spotify match cost zero searches (the endpoint gates on the cache).
+            if (
+              !job.track.__rematched &&
+              /private|removed|age.?restricted|unavailable|not a video|copyright/i.test(res)
+            ) {
+              const re = await deps.api("/api/spotify-rematch", {
+                title: job.track.title,
+                author: job.track.author,
+                exclude: job.track.videoId,
+              });
+              const nv = re?.data?.videoId;
+              if (re?.ok && re?.data?.healed && nv && nv !== job.track.videoId) {
+                deps.log(`rematch ${job.track.videoId} → ${nv} (${job.track.title.slice(0, 40)}) — retrying with fresh upload`);
+                job.track = { ...job.track, videoId: nv, __rematched: true };
+                sess.queue.push(job);
+                persistQueue(sess.chatId, sess);
+                continue;
+              }
+            }
             failed.push({ track: job.track, quality: job.quality, error: res });
           } else {
             const L = live.get(key);
