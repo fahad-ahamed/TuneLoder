@@ -1,5 +1,45 @@
 # TuneLoder — Cleanup Log
 
+## 2026-12-07 (evening) — সার্ভার-ডাউন আউটেজের রুট-কজ ফিক্স + মাল্টি-ইউজার লোড-শেডিং + Broadcast/Migration feature
+
+**আউটেজ রুট-কজ (সব সমস্যার উৎস)**: বক্সে RAM মাত্র ৯০৮MB, swap নেই। ইঞ্জিনে কিউ-ক্যাপ
+ছিল না — অনেক user একসাথে এলে অপেক্ষমাণ জব + খোলা HTTP রিকোয়েস্ট অবর্ণনীয়ভাবে জমত,
+প্রতিটা yt-dlp `-N 16` কানেকশন খেত, আর আটকে থাকা ট্রান্সফার ৬০০ সেকেন্ট পর্যন্ত বসে থাকত।
+ফলাফল: OOM-thrash → সাইট/বট/SSH/টানেল সব মরে যেত।
+
+**লোড-শেডিং ফিক্স (providers.ts, settings.ts, রাউট)**:
+- `queueCap` (default 12, admin-এডিটেবল): ক্যাপ ছাড়ালে N+1-তম জব সঙ্গে সঙ্গে
+  honest **503 "সার্ভার ব্যস্ত"** — হ্যাং নয়।
+- `/api/download` + `/api/fetch-audio` + `/api/download-file`: 503 busy রেসপন্স
+  (`Retry-After` সহ); ওয়েবসাইট ১৫ সেকেন্ড পরপর ২ বার auto-retry করে।
+- **স্টল-ওয়াচডগ**: yt-dlp ৯০ সেকেন্ড কোনো প্রগ্রেস না দিলে SIGKILL → retry/হোনেস্ট
+  error ("logo-তে আটকে থাকা" শেষ)। পুরনো ৬০০s absolute cap ও আছে।
+- `-N 16` → `-N 8`: প্রতি জবে কানেকশন অর্ধেক — মেমরি + WARP-কনটেনশন তীব্র কমে।
+- কিউতে অপেক্ষারত জব `/api/progress`-এ `phase:"queued" + position` দেয় — সাইটে
+  "⏳ queue #N", বটের স্ট্যাটাসে অবস্থান দেখা যায়।
+- বক্সের জন্য সার্ভার config: `maxConcurrency=1`, `queueCap=8` + **১GB swap ফাইল**
+  (deploy স্ক্রিপ্ট fstab সহ) — এখন থেকে লোড স্পাইকে বক্স মরবে না, শুধু ধীর হবে।
+
+**বট ফিক্স**: engine 503 busy হলে fetchTrack ২০ সেকেন্ড গ্যাপে ৪ বার রিট্রাই করে
+(ট্র্যাক fail নয়, "engine busy" লগ)।
+
+**Broadcast / Migration (নতুন feature)**:
+- বট প্রতিটা interaction-এ `data/tgbot-users.json` আপডেট করে — কারা বট ব্যবহার
+  করছে তার রেজিস্ট্রি (0o600 PII-safe, ৫ মিনিট throttle)।
+- `/admin → Broadcast`: সব user-কে একটা মেসেজ — admin API `POST /api/bot-broadcast`
+  → `data/broadcast.json` → বট ১০ সেকেন্ড পরপর পোল করে ৩৫০ms পেসিং + retry_after
+  honor করে পাঠায়; sent/failed সংখ্যা admin-এ দেখা যায়; stale "sending" ১৫ মিনিটে
+  বন্ধ হয় (ডাবল-পিং নেই)।
+- **Auto-migration**: বটের token বদলালে (admin → Telegram bot → connect) নতুন বট
+  সেভ হওয়ার **আগে** পুরনো টোকেন দিয়ে সব known user-এর কাছে নতুন বটের লিংক চলে যায়
+  ("🔔 নতুন বট চালু — t.me/<newbot>")। নতুন বট চালু হওয়ার পরে এটা পাঠানো যায় না
+  (Telegram rule), তাই পুরনোটা থাকতে থাকতেই। রেজাল্ট broadcast.json-এ সেভ হয়।
+- নতুন কমান্ড **/link**: ওয়েবসাইটের বর্তমান টানেল URL (quick tunnel বদলালে user
+  সর্বশেষ লিংক নিতে পারবে)।
+- টেস্ট: নতুন রিপো-বদ্ধ মক স্যুট `scripts/tests/tgbot_mock_test.mjs` — ১৩ অ্যাসারশন
+  (registry, broadcast delivery + 429 retry + stale recovery, busy-retry, parsing)।
+- lint: theme-toggle.tsx-এর পুরনো setState-in-effect error ঠিক (rAF defer)।
+
 ## 2026-12-07 — অডিট, বাগ ফিক্স, branding + colour grading feature, টেক্সট ক্লিনআপ (v0.3.2)
 
 **ফিক্স (বাগ)**:

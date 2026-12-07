@@ -24,6 +24,89 @@ function readConfig(): { token?: string; username?: string } | null {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* migration — when the bot token changes, the OLD bot (the one users   */
+/* actually have a chat with) announces the new bot to every known user */
+/* ------------------------------------------------------------------ */
+
+const USERS_FILE = path.join(DATA_DIR, "tgbot-users.json");
+const BROADCAST_FILE = path.join(DATA_DIR, "broadcast.json");
+const MIGRATION_GAP_MS = 350;
+const MIGRATION_DEADLINE_MS = 90_000;
+
+function knownUsers(): Record<string, { u?: string | null; f?: string | null; ls?: number }> {
+  try { return JSON.parse(fs.readFileSync(USERS_FILE, "utf8")); } catch { return {}; }
+}
+
+function brandName(): string {
+  try {
+    // avoid a settings.ts import cycle risk — read data/config.json directly
+    const store = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "config.json"), "utf8"));
+    const n = String(store?.settings?.branding?.name ?? "").trim();
+    return n ? n.slice(0, 40) : "TuneLoad";
+  } catch {
+    return "TuneLoad";
+  }
+}
+
+async function tgSend(token: string, body: Record<string, unknown>): Promise<{ ok: boolean; description?: string; retryAfter?: number }> {
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(30_000),
+    }).then((x) => x.json());
+    const ra = Number(r?.parameters?.retry_after) || 0;
+    return { ok: !!r?.ok, description: r?.description, retryAfter: ra };
+  } catch (e) {
+    return { ok: false, description: (e as Error).message };
+  }
+}
+
+/** Tell every known user (from the OLD token, which they all have a chat
+ *  with) that a new bot is live. Telegram forbids a brand-new bot from
+ *  messaging people who never opened a chat with it — so the announcement
+ *  MUST go out before the old token is retired. Returns {sent, failed}. */
+async function sendMigrationAnnouncement(oldToken: string, newUsername: string | null): Promise<{ sent: number; failed: number }> {
+  const users = knownUsers();
+  const ids = Object.keys(users);
+  if (!ids.length || !newUsername) return { sent: 0, failed: 0 };
+  const text =
+    `🔔 ${brandName()} — নতুন বট চালু হয়েছে!\n\n` +
+    `বট বদলে গেছে, তাই একবার নতুন বট থেকে /start দিতে হবে:\n` +
+    `👉 https://t.me/${newUsername}\n\n` +
+    `এই পুরনো বট খুব শীঘ্রই বন্ধ হয়ে যাবে। নতুন বটে সব আগের মতোই কাজ করবে — লিংক পাঠাও, বাকিটা বাটনে।`;
+  const deadline = Date.now() + MIGRATION_DEADLINE_MS;
+  let sent = 0;
+  let failed = 0;
+  for (const id of ids) {
+    if (Date.now() > deadline) break;
+    let r = await tgSend(oldToken, { chat_id: id, text });
+    if (!r.ok && r.retryAfter && r.retryAfter <= 30) {
+      await new Promise((res) => setTimeout(res, (r.retryAfter! + 1) * 1000));
+      r = await tgSend(oldToken, { chat_id: id, text });
+    }
+    if (r.ok) sent++; else failed++;
+    await new Promise((res) => setTimeout(res, MIGRATION_GAP_MS));
+  }
+  // record the result so /admin → Broadcast shows it (written as "done" —
+  // the bot's poller only picks up "pending" files, so no double-send)
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(
+      BROADCAST_FILE,
+      JSON.stringify(
+        { id: `m${Date.now().toString(36)}`, kind: "migration", text, createdAt: Date.now(), status: "done", sent, failed, finishedAt: Date.now() },
+        null,
+        2
+      ),
+      { mode: 0o600 }
+    );
+  } catch { /* best-effort */ }
+  return { sent, failed };
+}
+
 /** true only when the process is ALIVE — kill(pid,0) lies for zombie children
     (the detached bot becomes an unreaped zombie when it dies, and signal-0
     succeeds against a zombie), so read /proc/<pid>/stat state instead */
@@ -217,6 +300,20 @@ export async function POST(req: NextRequest) {
   }
 
   fs.mkdirSync(DATA_DIR, { recursive: true });
+
+  // MIGRATION: the old token must announce the new bot BEFORE it's retired
+  // (a fresh bot cannot message users who never started a chat with it).
+  // Only on a genuine token CHANGE — reconnecting the same bot skips this.
+  const oldCfg = readConfig();
+  let migration: { sent: number; failed: number; skipped?: boolean } | null = null;
+  if (oldCfg?.token && oldCfg.token !== token && me.result?.username) {
+    try {
+      migration = await sendMigrationAnnouncement(oldCfg.token, me.result.username);
+    } catch {
+      migration = { sent: 0, failed: 0, skipped: true };
+    }
+  }
+
   fs.writeFileSync(CFG_FILE, JSON.stringify({ token, username: me.result?.username ?? null }, null, 2), {
     mode: 0o600,
   });
@@ -226,6 +323,7 @@ export async function POST(req: NextRequest) {
     ok: true,
     username: me.result?.username ?? null,
     pid: pid ?? null,
+    migration,
     note: pid
       ? "Bot is live. Open Telegram, send your bot any YouTube link and it will reply with the MP3."
       : "Token saved, but the bot process exited immediately — check the log under the form (it states why: usually a token that Telegram rejects or a leftover instance, which this deploy now kills automatically).",

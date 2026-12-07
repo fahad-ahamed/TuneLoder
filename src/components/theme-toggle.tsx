@@ -11,7 +11,10 @@ export default function ThemeToggle({ className = "" }: { className?: string }) 
 
   useEffect(() => {
     const el = document.documentElement;
-    setDark(el.classList.contains("dark"));
+    // defer the read until after paint — a synchronous setState inside the
+    // effect body triggers a cascading render (and the React lint error);
+    // the placeholder icon covers those first frames, so nothing flashes
+    const raf = requestAnimationFrame(() => setDark(el.classList.contains("dark")));
     // follow the OS if the user never picked explicitly
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const onChange = (e: MediaQueryListEvent) => {
@@ -23,7 +26,10 @@ export default function ThemeToggle({ className = "" }: { className?: string }) 
       setDark(e.matches);
     };
     mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
+    return () => {
+      mq.removeEventListener("change", onChange);
+      cancelAnimationFrame(raf);
+    };
   }, []);
 
   const toggle = () => {

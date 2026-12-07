@@ -18,6 +18,7 @@ import {
   SlidersHorizontal,
   Eye,
   EyeOff,
+  Megaphone,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -284,6 +285,10 @@ function AdminDashboard({ onPasswordCustom, onBrand }: { onPasswordCustom: () =>
   const [tgToken, setTgToken] = useState("");
   const [showTgToken, setShowTgToken] = useState(false);
   const [tgBusy, setTgBusy] = useState(false);
+  const [bcUsers, setBcUsers] = useState<number | null>(null);
+  const [bcText, setBcText] = useState("");
+  const [bcBusy, setBcBusy] = useState(false);
+  const [bcLast, setBcLast] = useState<Record<string, unknown> | null>(null);
   const [newPassword, setNewPassword] = useState("");
   const [pwBusy, setPwBusy] = useState(false);
   const [ckBusy, setCkBusy] = useState(false);
@@ -406,6 +411,13 @@ function AdminDashboard({ onPasswordCustom, onBrand }: { onPasswordCustom: () =>
     fetch("/api/spotify-cookie")
       .then((r) => r.json())
       .then((d) => setSpPreview(d?.preview ?? null))
+      .catch(() => {});
+    fetch("/api/bot-broadcast")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        setBcUsers(d?.users ?? 0);
+        setBcLast(d?.last ?? null);
+      })
       .catch(() => {});
   }, [hydrateSettings]);
 
@@ -590,7 +602,12 @@ function AdminDashboard({ onPasswordCustom, onBrand }: { onPasswordCustom: () =>
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error ?? "Failed");
-      toast.success(`Bot @${data.username ?? "bot"} connected — send it a YouTube link in Telegram!`);
+      const mig = data?.migration;
+      toast.success(
+        mig && !mig.skipped
+          ? `Bot @${data.username ?? "bot"} connected — migration message sent to ${mig.sent ?? 0} user${mig.failed ? `, ${mig.failed} failed` : ""}!`
+          : `Bot @${data.username ?? "bot"} connected — send it a YouTube link in Telegram!`
+      );
       setTgToken("");
       refresh();
     } catch (e) {
@@ -606,6 +623,27 @@ function AdminDashboard({ onPasswordCustom, onBrand }: { onPasswordCustom: () =>
     toast("Bot disconnected");
     refresh();
     setTgBusy(false);
+  };
+
+  const sendBroadcast = async () => {
+    if (!bcText.trim()) return;
+    setBcBusy(true);
+    try {
+      const res = await fetch("/api/bot-broadcast", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: bcText.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error ?? "Failed");
+      toast.success(`Broadcast queued — ${data.users} user-এর কাছে ~১০ সেকেন্ডের মধ্যে পৌঁছাবে।`);
+      setBcText("");
+      refresh();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBcBusy(false);
+    }
   };
 
   const changePassword = async () => {
@@ -1291,6 +1329,56 @@ function AdminDashboard({ onPasswordCustom, onBrand }: { onPasswordCustom: () =>
               </Button>
             )}
           </div>
+        </div>
+      </section>
+
+      {/* broadcast — message every known bot user; auto-migration on token change */}
+      <section className="rounded-2xl border border-border bg-card/50 p-5">
+        <div className="flex items-center gap-2">
+          <Megaphone className="h-4 w-4 brand-text" />
+          <h2 className="text-sm font-semibold">Broadcast / Migration</h2>
+          <Badge variant="outline" className="ml-auto text-[10px] border-border bg-card/60 text-muted-foreground">
+            {bcUsers === null ? "…" : `${bcUsers} user`}
+          </Badge>
+        </div>
+        <p className="mt-2 text-xs leading-relaxed text-muted-foreground/80">
+          সব bot user-এর কাছে একটা মেসেজ পাঠান (নোটিশ, ঘোষণা, নতুন ফিচার)। user তালিকা হলো বটে
+          অন্তত একবার মেসেজ দিয়েছে এমন সব চ্যাট — বট প্রতিটা interaction-এ তালিকা আপডেট করে।
+          <span className="block mt-1">
+            বট বদলালে (নতুন token connect) পুরনো বট নিজেই সব user-কে নতুন বটের লিংক পাঠিয়ে দেয় —
+            এটাই migration, আলাদা করে কিছু করতে হয় না।
+          </span>
+        </p>
+        <div className="mt-3 space-y-2.5">
+          <textarea
+            value={bcText}
+            onChange={(e) => setBcText(e.target.value.slice(0, 3500))}
+            placeholder="যা পাঠাতে চান সেটা লিখুন… (ইমোজি চলবে, সর্বোচ্চ ৩৫০০ অক্ষর)"
+            rows={3}
+            className="w-full rounded-xl border border-border bg-card/70 p-3 text-xs leading-relaxed outline-none focus:ring-2 focus:ring-ring/40 min-h-[72px] resize-y"
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <Button onClick={sendBroadcast} disabled={!bcText.trim() || bcBusy} size="sm" className="brand-bg font-semibold">
+              {bcBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Megaphone className="h-4 w-4" />}
+              Send to all users
+            </Button>
+            {bcUsers === 0 && (
+              <span className="text-[11px] text-muted-foreground/70">
+                এখনো কোনো user নেই — বটে কেউ /start দিলে তালিকায় ঢুকবে।
+              </span>
+            )}
+          </div>
+          {bcLast && (
+            <p className="text-[11px] text-muted-foreground/70 leading-relaxed">
+              Last:{" "}
+              {bcLast.kind === "migration"
+                ? "migration notice"
+                : "broadcast"}{" "}
+              · sent {String(bcLast.sent ?? 0)}, failed {String(bcLast.failed ?? 0)}
+              {bcLast.finishedAt ? ` · ${new Date(Number(bcLast.finishedAt)).toLocaleString()}` : bcLast.status === "pending" ? " · queued…" : bcLast.status === "sending" ? " · sending…" : ""}
+              {bcLast.note ? ` · ${String(bcLast.note).slice(0, 60)}` : ""}
+            </p>
+          )}
         </div>
       </section>
 

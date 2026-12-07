@@ -49,6 +49,17 @@ export async function POST(req: NextRequest) {
   // 1) resolve an audio source via the provider chain (cookie sets auto-switch)
   const resolved = await resolveAudio(videoId, bitrate);
 
+  // LOAD-SHEDDING: the engine queue is at cap — answer NOW with an honest 503
+  // so the browser can show "server busy" and auto-retry, instead of holding
+  // this request open forever (that pile-up is what took the whole box down).
+  if (resolved.kind === "busy") {
+    updateJob(jobKey(videoId, bitrate), { phase: "error", kind: "busy" });
+    return new Response(
+      JSON.stringify({ busy: true, error: "Server busy", hint: "সার্ভার ব্যস্ত — কিউ ভরা আছে। কয়েক সেকেন্ড পরে আবার চেষ্টা করুন।" }),
+      { status: 503, headers: { "Content-Type": "application/json", "Retry-After": "15" } }
+    );
+  }
+
   if (resolved.cancelled) {
     return new Response(
       JSON.stringify({ error: "Cancelled", cancelled: true }),

@@ -54,6 +54,8 @@ type DlState = {
   pct?: number;
   speed?: string;
   eta?: string;
+  /** waiting for a free engine slot behind other users' jobs → "Queue #N" */
+  queuePos?: number;
   /** server streamed the whole response → "Sent to your browser ✓" */
   delivered?: boolean;
 };
@@ -508,7 +510,12 @@ export default function Home() {
       fetch(`/api/progress?key=${encodeURIComponent(key)}`)
         .then((r) => r.json())
         .then((j) => {
-          if (j?.phase === "downloading" || j?.phase === "encoding" || j?.phase === "starting") {
+          if (j?.phase === "queued") {
+            setDl((s) => ({
+              ...s,
+              [t.videoId]: { status: "downloading", queuePos: j.position ?? undefined },
+            }));
+          } else if (j?.phase === "downloading" || j?.phase === "encoding" || j?.phase === "starting") {
             setDl((s) => ({
               ...s,
               [t.videoId]: { status: "downloading", enc: j.phase === "encoding", pct: j.pct, speed: j.speed, eta: j.eta },
@@ -621,11 +628,21 @@ export default function Home() {
         });
       }
 
-      const res = await fetch("/api/download", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ videoId: t.videoId, bitrate: quality, title: t.title, author: t.author }),
-      });
+      // LOAD-SHEDDING client: a 503 "server busy" (engine queue at cap) is
+      // temporary by design — auto-retry twice with a 15s gap instead of
+      // failing the click. The third refusal gives up honestly.
+      const post = () =>
+        fetch("/api/download", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ videoId: t.videoId, bitrate: quality, title: t.title, author: t.author }),
+        });
+      let res = await post();
+      for (let busyTry = 0; res.status === 503 && busyTry < 2; busyTry++) {
+        toast.info(`${t.title.slice(0, 36)} — সার্ভার ব্যস্ত, ১৫ সেকেন্ডে আবার চেষ্টা করছি…`);
+        await new Promise((r) => setTimeout(r, 15_000));
+        res = await post();
+      }
       if (!res.ok) {
         const err = await res.json().catch(() => ({ error: "Download failed" }));
         const cancelled = err?.cancelled;
@@ -765,11 +782,20 @@ export default function Home() {
           const t = selectedList[cursor++];
           try {
             setDl((s) => ({ ...s, [t.videoId]: { status: "downloading" } }));
-            const res = await fetch("/api/download", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ videoId: t.videoId, bitrate, title: t.title, author: t.author }),
-            });
+            const post = () =>
+              fetch("/api/download", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ videoId: t.videoId, bitrate, title: t.title, author: t.author }),
+              });
+            let res = await post();
+            // server busy (queue cap): one patient retry before giving up —
+            // the batch worker reports honest failures at the end
+            if (res.status === 503) {
+              toast.info(`${t.title.slice(0, 36)} — সার্ভার ব্যস্ত, একবার আবার চেষ্টা করছি…`);
+              await new Promise((r) => setTimeout(r, 15_000));
+              res = await post();
+            }
             if (!res.ok) {
               const err = await res.json().catch(() => ({}));
               throw new Error(err?.hint || err?.error || `HTTP ${res.status}`);
@@ -1468,7 +1494,9 @@ function TrackRow({
       )}
       {state?.status === "downloading" && (
         <div className="flex items-center gap-1.5 text-xs text-muted-foreground shrink-0 tabular-nums">
-          {state.enc ? (
+          {state.queuePos != null ? (
+            <span className="animate-pulse">⏳ queue #{state.queuePos}</span>
+          ) : state.enc ? (
             <span className="text-muted-foreground/90">🎧 encoding…</span>
           ) : state.pct != null ? (
             <>

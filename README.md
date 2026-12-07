@@ -5,6 +5,31 @@ auto-switch**, **Telegram bot downloads** (button-driven, zero typing), an
 **admin control room** and **server auto-clean**, built like the popular
 "ytdown.to"-style server-side downloaders.
 
+## What's new (2026-12-07)
+
+- 🛡 **Multi-user load-shedding** — the engine queue now has a hard cap (`queueCap`,
+  admin-editable). The N+1th job gets an honest HTTP **503 "server busy"** in
+  milliseconds instead of hanging forever; the website auto-retries and shows
+  "⏳ queue #N" positions, the bot retries patiently. This is the fix for the
+  "many users at once → everything freezes" failure mode (on a 908MB box the
+  unbounded pile-up caused OOM thrash that took down the site, bot, SSH *and*
+  the tunnel).
+- 🩺 **Stall watchdog** — a download with no progress for 90s is killed and
+  retried/fails honestly (no more "stuck at the logo" for ten minutes). Per-job
+  fragment connections halved (16→8) to cut memory and WARP contention.
+- 📣 **Broadcast / Migration** — `/admin → Broadcast` sends one message to every
+  known bot user (flood-safe pacing, sent/failed report). When the admin
+  connects a **new bot token**, the *old* bot automatically tells all users the
+  new bot's link first (Telegram forbids a brand-new bot from initiating chats),
+  then the swap happens.
+- 🔗 **`/link` bot command** — always answers with the site's *current* tunnel
+  URL (quick tunnels rotate on restart).
+- 🧪 New in-repo test suite: `scripts/tests/tgbot_mock_test.mjs` (13 assertions:
+  broadcast delivery, retry_after honoring, user registry, engine-busy retries).
+- 🧰 Ops: 1GB swapfile now provisioned by the deploy script; engine sized for
+  small boxes (`maxConcurrency=1, queueCap=8` on the 908MB VPS — raise in
+  `/admin` if you have more RAM).
+
 ## Features
 
 - ⚡ **Speed-first engine** (no PO-token server, no third-party mirror proxies):

@@ -42,6 +42,14 @@ export async function GET(req: NextRequest) {
 
   const resolved = await resolveAudio(videoId, bitrate);
 
+  // LOAD-SHEDDING (see /api/download): honest 503 instead of a hanging stream
+  if (resolved.kind === "busy") {
+    return Response.json(
+      { busy: true, error: "Server busy", hint: "সার্ভার ব্যস্ত — কয়েক সেকেন্ড পরে আবার চেষ্টা করুন।" },
+      { status: 503, headers: { "Retry-After": "15" } }
+    );
+  }
+
   if (resolved.cancelled) {
     return Response.json({ error: "Cancelled", cancelled: true }, { status: 422 });
   }

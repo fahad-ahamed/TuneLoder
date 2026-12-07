@@ -48,6 +48,9 @@ export type BrandingSettings = {
 export type EngineSettings = {
   maxConcurrency: number; // 0 = auto
   botParallel: number; // bot queue workers (1-4; default 2)
+  queueCap: number; // max jobs allowed in the engine at once (running + waiting) —
+  // the N+1th job gets an honest "server busy" instead of hanging forever;
+  // this is the load-shedding that keeps the box alive under many users
   proxyUrl: string; // yt-dlp --proxy ("" = off) — escape hatch when YouTube flags the VPS IP
   runGapMs: number;
   autoPrefetchPlaylist: boolean;
@@ -68,6 +71,7 @@ export const BRANDING_DEFAULTS: BrandingSettings = {
 const DEFAULTS: EngineSettings = {
   maxConcurrency: 0,
   botParallel: 2, // hides Telegram upload time behind the next download; 1GB RAM-safe
+  queueCap: 12, // refuse the 13th parallel job with "busy" — no more silent pile-ups
   proxyUrl: "",
   runGapMs: 250,
   autoPrefetchPlaylist: true, // server pre-prepares tracks → click lands on the cache (~1s)
@@ -107,6 +111,7 @@ export function getSettings(): EngineSettings {
   return {
     maxConcurrency: clampInt(s.maxConcurrency, 0, 16, DEFAULTS.maxConcurrency),
     botParallel: clampInt(s.botParallel, 1, 4, DEFAULTS.botParallel),
+    queueCap: clampInt(s.queueCap, 4, 100, DEFAULTS.queueCap),
     proxyUrl: typeof s.proxyUrl === "string" ? s.proxyUrl.trim().slice(0, 300) : "",
     runGapMs: clampInt(s.runGapMs, 0, 10_000, DEFAULTS.runGapMs),
     autoPrefetchPlaylist: s.autoPrefetchPlaylist !== false,

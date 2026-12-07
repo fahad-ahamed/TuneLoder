@@ -93,6 +93,26 @@ export function engineQueueInfo(): { running: number; waiting: number; max: numb
   return { running: g.running, waiting: Math.max(0, inFlightCount() - g.running), max: g.max };
 }
 
+/**
+ * Load-shedding cap: the maximum number of jobs allowed to sit in the engine
+ * at once (running + waiting). HISTORY: there was NO cap — under many parallel
+ * users the waiting pile grew without bound, every pile-up held an HTTP
+ * request open, and the box died of memory exhaustion (the "everything hangs,
+ * even SSH" outage of 2026-12-07). Now the N+1th job is refused immediately
+ * with kind:"busy" so the site and bot can show "server busy" and retry
+ * instead of silently hanging. Admins override via /admin (queueCap).
+ */
+export function queueCap(): number {
+  const s = getSettings();
+  const n = Number(s.queueCap);
+  return Number.isFinite(n) && n >= 4 && n <= 100 ? Math.floor(n) : 12;
+}
+
+/** true when the engine queue has hit its cap — callers return an honest "busy" */
+export function queueIsFull(): boolean {
+  return inFlightCount() >= queueCap();
+}
+
 /* ------------------------------------------------------------------ */
 /* cookie sets (multi, auto-switch)                                     */
 /* ------------------------------------------------------------------ */
@@ -347,11 +367,11 @@ export function parseYouTubeUrl(raw: string): { videoId: string | null; playlist
 /* engine gate — serialize yt-dlp children (rate-limit friendliness)    */
 /* ------------------------------------------------------------------ */
 
-type Gate = { running: number; max: number; lastRunEnd: number };
+type Gate = { running: number; max: number; waiting: number; lastRunEnd: number };
 const gGate = globalThis as unknown as { __tlGate?: Gate };
 function gate(): Gate {
   if (!gGate.__tlGate) {
-    gGate.__tlGate = { running: 0, max: maxConcurrency(), lastRunEnd: 0 };
+    gGate.__tlGate = { running: 0, max: maxConcurrency(), waiting: 0, lastRunEnd: 0 };
   }
   const g = gGate.__tlGate;
   g.max = maxConcurrency(); // live: dashboard changes apply to the very next run
@@ -361,30 +381,40 @@ const RUN_GAP_MS_DEFAULT = 150; // tiny pacing gap between engine runs (admin ov
 
 async function withGate<T>(key: string | null, fn: () => Promise<T>): Promise<T> {
   const g = gate();
-  // wait for a free slot; the wait itself is cancellable and re-checks the slot
-  // after every wake (a released waiter that lost the race loops instead of
-  // over-counting g.running — the old code incremented unconditionally)
-  for (;;) {
-    if (g.running < g.max) break;
-    const cancelled = key
-      ? await waitOrCancel(key, 500)
-      : await new Promise<boolean>((r) => setTimeout(() => r(false), 500));
-    if (cancelled) throw new Error("Cancelled");
-  }
-  g.running++;
+  // queue-position feedback: while a tracked job waits for a slot, publish
+  // "queued" + position so /api/progress, the site and the bot can show
+  // "আপনার অবস্থান #N" instead of a silent spinner
+  const tracked = key != null;
+  if (tracked) g.waiting++;
   try {
-    const gap = Math.max(RUN_GAP_MS_DEFAULT, getSettings().runGapMs);
-    const wait = g.lastRunEnd + gap - Date.now();
-    if (wait > 0) {
+    // wait for a free slot; the wait itself is cancellable and re-checks the slot
+    // after every wake (a released waiter that lost the race loops instead of
+    // over-counting g.running — the old code incremented unconditionally)
+    for (;;) {
+      if (g.running < g.max) break;
+      if (tracked) updateJob(key, { phase: "queued", position: g.waiting });
       const cancelled = key
-        ? await waitOrCancel(key, wait)
-        : await new Promise<boolean>((r) => setTimeout(() => r(false), wait));
+        ? await waitOrCancel(key, 500)
+        : await new Promise<boolean>((r) => setTimeout(() => r(false), 500));
       if (cancelled) throw new Error("Cancelled");
     }
-    return await fn();
+    g.running++;
+    try {
+      const gap = Math.max(RUN_GAP_MS_DEFAULT, getSettings().runGapMs);
+      const wait = g.lastRunEnd + gap - Date.now();
+      if (wait > 0) {
+        const cancelled = key
+          ? await waitOrCancel(key, wait)
+          : await new Promise<boolean>((r) => setTimeout(() => r(false), wait));
+        if (cancelled) throw new Error("Cancelled");
+      }
+      return await fn();
+    } finally {
+      g.running--;
+      g.lastRunEnd = Date.now();
+    }
   } finally {
-    g.running--;
-    g.lastRunEnd = Date.now();
+    if (tracked) g.waiting--;
   }
 }
 
@@ -502,9 +532,12 @@ function runYtDlp(
       "--retries", "3",
       "--fragment-retries", "5",
       "--extractor-retries", "2",
-      // 16 parallel fragment connections — the single biggest raw-throughput
-      // lever for a single track (throttle-pool friendly: one video, many bytes)
-      "-N", "16",
+      // 8 parallel fragment connections (was 16): through the single WARP pipe
+      // 16 connections per job × several jobs saturate memory + TCP buffers
+      // and contended so badly that 3 parallel tracks took LONGER than
+      // sequential. 8 keeps a single track fast while letting the machine
+      // breathe under several users (the 2026-12-07 OOM outage).
+      "-N", "8",
       "-f", "bestaudio[ext=m4a]/bestaudio/best",
       "-x", "--audio-format", "mp3", "--audio-quality", `${bitrate}K`,
       "--embed-thumbnail",
@@ -519,9 +552,16 @@ function runYtDlp(
     runners().set(key, child);
     let stderrTail: string[] = [];
     let timer: ReturnType<typeof setTimeout>;
+    // STALL WATCHDOG: a 600s absolute cap alone lets a wedged transfer sit
+    // there for ten minutes ("logo-তে আটকে গেছে"). Any progress line resets a
+    // shorter 90s stall timer — no output for 90s means the transfer is dead:
+    // kill it, the retry rounds / honest error take over instead of silence.
+    let lastDataAt = Date.now();
+    let stallTimer: ReturnType<typeof setInterval> | null = null;
 
     const finish = (fn: () => void) => {
       clearTimeout(timer);
+      if (stallTimer) clearInterval(stallTimer);
       try { child.kill("SIGKILL"); } catch { /* noop */ }
       fn();
     };
@@ -530,11 +570,19 @@ function runYtDlp(
       finish(() => reject(new Error("yt-dlp timed out after 600s")));
     }, 600_000);
 
+    stallTimer = setInterval(() => {
+      if (Date.now() - lastDataAt > 90_000) {
+        finish(() => reject(new Error("yt-dlp stalled — no progress for 90s (killed by stall watchdog)")));
+      }
+    }, 15_000);
+
     child.stdout?.on("data", (d: Buffer) => {
+      lastDataAt = Date.now();
       const lines = d.toString().split("\n").filter((l) => l.includes("[download]"));
       if (lines.length) onLog(lines[lines.length - 1].trim());
     });
     child.stderr?.on("data", (d: Buffer) => {
+      lastDataAt = Date.now();
       for (const l of d.toString().split("\n")) {
         if (l.trim()) { stderrTail.push(l.trim()); if (stderrTail.length > 6) stderrTail.shift(); }
       }
@@ -842,11 +890,22 @@ export function resolveAudio(videoId: string, bitrate: number): Promise<Resolved
     clearCancelled(key);
     return existing;
   }
+  // LOAD-SHEDDING: refuse the job while the queue is at cap (see queueCap()).
+  // Hanging here instead is what piled hundreds of open HTTP requests onto
+  // the box and took the whole server down under many parallel users.
+  if (queueIsFull()) {
+    const waiting = engineQueueInfo().waiting;
+    return Promise.resolve({
+      provider: "none",
+      kind: "busy",
+      logs: [`queue: full (${waiting} waiting, cap ${queueCap()}) — refused without hanging`],
+    });
+  }
   const p = resolveAudioInner(videoId, bitrate)
     .then((res) => {
       // circuit-breaker accounting: success heals, failure builds pressure —
-      // but VIDEO problems and user cancels are not engine failures
-      if (res.cancelled || res.kind === "video") return res; // user/track actions don't count
+      // but VIDEO problems, user cancels and BUSY refusals are not engine failures
+      if (res.cancelled || res.kind === "video" || res.kind === "busy") return res; // not engine failures
       if (res.provider !== "none") breaker().streak = 0;
       else {
         const br = breaker();

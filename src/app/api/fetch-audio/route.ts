@@ -59,6 +59,21 @@ export async function POST(req: NextRequest) {
 
   const resolved = await resolveAudio(videoId, bitrate);
 
+  // LOAD-SHEDDING (see /api/download): honest "busy" instead of hanging the
+  // bot's worker on an unbounded pile — the bot retries with backoff.
+  if (resolved.kind === "busy") {
+    return Response.json(
+      {
+        ok: false,
+        busy: true,
+        error: "Server busy",
+        hint: "সার্ভার ব্যস্ত — কিউ ভরা। বট একটু পরে আবার চেষ্টা করবে।",
+        kind: "busy",
+      },
+      { status: 503, headers: { "Retry-After": "20" } }
+    );
+  }
+
   if (resolved.cancelled) {
     return Response.json({ ok: false, error: "Cancelled", cancelled: true }, { status: 422 });
   }

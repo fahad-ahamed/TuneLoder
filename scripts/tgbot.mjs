@@ -44,6 +44,149 @@ export function _test_stateFile(newPath) {
   return STATE_FILE;
 }
 
+/** broadcast user registry: { "chatId": { u, f, ls } } — every interaction
+ *  upserts it, so /admin → Broadcast (and the auto-migration on bot change)
+ *  knows exactly which chats to reach. 0o600: it is PII (usernames). */
+const USERS_FILE = process.env.TG_USERS_FILE || path.join(ROOT, "data", "tgbot-users.json");
+export function _test_usersFile(newPath) {
+  return newPath ? (USERS_FILE = newPath) : USERS_FILE;
+}
+function loadUsers() {
+  try { return JSON.parse(fs.readFileSync(USERS_FILE, "utf8")); } catch { return {}; }
+}
+function ensureUser(chatId, from) {
+  try {
+    const k = String(chatId);
+    const users = loadUsers();
+    const prev = users[k] ?? {};
+    const next = {
+      u: from?.username ? String(from.username).slice(0, 64) : prev.u ?? null,
+      f: from?.first_name ? String(from.first_name).slice(0, 64) : prev.f ?? null,
+      ls: Date.now(),
+    };
+    // rewrite only on change or when the lastSeen stamp is >5min stale —
+    // writing on every tap would churn the file for no benefit
+    if (prev.u === next.u && prev.f === next.f && prev.ls && Date.now() - prev.ls < 300_000) return;
+    users[k] = next;
+    fs.mkdirSync(path.dirname(USERS_FILE), { recursive: true });
+    fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2), { mode: 0o600 });
+  } catch (e) {
+    log(`ensureUser: ${e.message}`);
+  }
+}
+export function _test_ensureUser(chatId, from) {
+  ensureUser(chatId, from);
+}
+
+/** admin-authored broadcast: /api/bot-broadcast writes data/broadcast.json
+ *  ({id, text, status:"pending"}) → we deliver it to every known user with
+ *  flood-safe pacing. kind:"migration" is the auto note sent when the bot
+ *  token changes (old token tells users the new bot's link). */
+const BROADCAST_FILE = process.env.TG_BROADCAST_FILE || path.join(ROOT, "data", "broadcast.json");
+export function _test_broadcastFile(newPath) {
+  return newPath ? (BROADCAST_FILE = newPath) : BROADCAST_FILE;
+}
+const BROADCAST_POLL_MS = 10_000;
+const BROADCAST_GAP_MS = 350; // sendMessage pacing (per-chat limit is the real wall)
+const BROADCAST_DEADLINE_MS = 10 * 60_000; // hard stop so one broadcast can't run forever
+let broadcastBusy = false;
+
+async function deliverBroadcast(token, bc) {
+  const users = loadUsers();
+  const ids = Object.keys(users);
+  bc.status = "sending";
+  bc.sent = 0;
+  bc.failed = 0;
+  fs.writeFileSync(BROADCAST_FILE, JSON.stringify(bc, null, 2), { mode: 0o600 });
+  log(`broadcast ${bc.id}: delivering to ${ids.length} user(s)`);
+  for (const id of ids) {
+    try {
+      const r = await fetch(`${TG_BASE}/bot${token}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: id, text: bc.text }),
+        signal: AbortSignal.timeout(30_000),
+      }).then((x) => x.json());
+      if (r?.ok) {
+        bc.sent++;
+      } else {
+        const ra = Number(r?.parameters?.retry_after) || 0;
+        if (ra > 0 && ra <= 30) {
+          await sleep((ra + 1) * 1000);
+          const r2 = await fetch(`${TG_BASE}/bot${token}/sendMessage`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chat_id: id, text: bc.text }),
+            signal: AbortSignal.timeout(30_000),
+          }).then((x) => x.json());
+          if (r2?.ok) bc.sent++;
+          else bc.failed++;
+        } else {
+          bc.failed++;
+        }
+        // 403/400 (blocked, chat not found) are expected for dead chats —
+        // don't spam the log with them; log anything else once
+        if (!/blocked|chat not found|kicked|deactivated|peers/i.test(String(r?.description))) {
+          log(`broadcast → ${id}: ${String(r?.description).slice(0, 90)}`);
+        }
+      }
+    } catch {
+      bc.failed++;
+    }
+    if (Date.now() - new Date(bc.createdAt ?? Date.now()).getTime() > BROADCAST_DEADLINE_MS) {
+      bc.note = "deadline hit — stopped early";
+      break;
+    }
+    await sleep(BROADCAST_GAP_MS);
+  }
+  bc.finishedAt = Date.now();
+  bc.status = "done";
+  fs.writeFileSync(BROADCAST_FILE, JSON.stringify(bc, null, 2), { mode: 0o600 });
+  log(`broadcast ${bc.id}: done — sent ${bc.sent}, failed ${bc.failed}`);
+}
+
+async function broadcastTick(token) {
+  if (broadcastBusy) return;
+  let bc = null;
+  try { bc = JSON.parse(fs.readFileSync(BROADCAST_FILE, "utf8")); } catch { return; }
+  if (!bc?.id || !bc.text || !bc.status) return;
+  if (bc.status === "pending") {
+    broadcastBusy = true;
+    try {
+      await deliverBroadcast(token, bc);
+    } catch (e) {
+      log(`broadcast error: ${e.message}`);
+      try {
+        fs.writeFileSync(
+          BROADCAST_FILE,
+          JSON.stringify({ ...bc, status: "done", finishedAt: Date.now(), note: `error: ${String(e.message).slice(0, 120)}` }, null, 2),
+          { mode: 0o600 }
+        );
+      } catch { /* noop */ }
+    } finally {
+      broadcastBusy = false;
+    }
+    return;
+  }
+  // a "sending" broadcast that never finished = the bot died mid-run → close
+  // it out so the next one can start (never re-send: that would double-ping)
+  if (bc.status === "sending" && !bc.finishedAt) {
+    const age = Date.now() - new Date(bc.createdAt ?? 0).getTime();
+    if (age > 15 * 60_000) {
+      try {
+        fs.writeFileSync(
+          BROADCAST_FILE,
+          JSON.stringify({ ...bc, status: "done", finishedAt: Date.now(), note: "stale sending state closed" }, null, 2),
+          { mode: 0o600 }
+        );
+      } catch { /* noop */ }
+    }
+  }
+}
+export function _test_broadcastTick(token) {
+  return broadcastTick(token);
+}
+
 // Telegram Bot API base (override for tests; production default unchanged)
 const TG_BASE = (process.env.TG_API_BASE || "https://api.telegram.org").replace(/\/$/, "");
 const API_BASE = process.env.TUNELOAD_API_BASE || `http://127.0.0.1:${process.env.PORT || 3000}`;
@@ -610,7 +753,7 @@ const HELP = [
   "• ডাউনলোড চলাকালীন লাইভ % দেখা যায়, ✖ Cancel আছে",
   "• ব্যস্ত থাকলে নতুন লিংক কিউতে ঢুকবে",
   "",
-  "কমান্ড: /mode · /quality · /jobs · /status · /cancel · /ip · /search <নাম> · /help",
+  "কমান্ড: /mode · /quality · /jobs · /status · /cancel · /ip · /link · /search <নাম> · /help",
 ].join("\n");
 
 function bar(pct) {
@@ -1156,7 +1299,19 @@ export function createBot(deps) {
           title: job.track.title,
           author: job.track.author,
         });
-        const res = await deps.api("/api/fetch-audio", params());
+        // ENGINE BUSY (503, queue at its load-shedding cap): wait and retry
+        // instead of failing the track — the queue drains as other users'
+        // jobs finish. 4 tries × 20s ≈ 80s of patience per track.
+        let res = null;
+        const BUSY_RETRY_MS = Number(process.env.TG_BUSY_RETRY_MS) || 20_000;
+        for (let busyTry = 0; busyTry < 4; busyTry++) {
+          res = await deps.api("/api/fetch-audio", params());
+          if (res.ok || !(res.data?.busy || res.status === 503)) break;
+          if (busyTry < 3) {
+            deps.log(`fetchTrack ${key}: engine busy (queue full) — retry ${busyTry + 1}/3 in ${Math.round(BUSY_RETRY_MS / 1000)}s`);
+            await sleep(BUSY_RETRY_MS);
+          }
+        }
         if (!res.ok) {
           if (res.data?.cancelled || /cancel/i.test(String(res.data?.error))) return "cancelled";
           throw new Error(res.data?.hint || res.data?.error || `HTTP ${res.status}`);
@@ -1669,6 +1824,19 @@ export function createBot(deps) {
       return;
     }
 
+    // /link — the website's CURRENT tunnel URL. Quick tunnels rotate whenever
+    // cloudflared/tunnelwatch restarts, so a saved old link "doesn't work" —
+    // users need a command that always returns the live one.
+    if (/^\/link/.test(text)) {
+      const url = await tunnelUrl("tunnel-http").catch(() => null);
+      return send(
+        chatId,
+        url
+          ? `🌐 ${BRAND} website:\n${url}\n\nসার্ভার রিস্টার্টে লিংক বদলাতে পারে — যেকোনো সময় /link লিখে সর্বশেষ লিংক নিয়ে নাও।`
+          : "⚠️ টানেল URL পাওয়া যায়নি — কিছুক্ষণ পরে আবার /link দাও (অথবা /ip দিয়ে নেটওয়ার্ক স্টেটাস দেখো)।"
+      );
+    }
+
     // /jobs — source-bot parity: running + queued jobs for this chat
     if (/^\/jobs/.test(text)) {
       const lines = [];
@@ -1867,6 +2035,11 @@ async function main() {
 
   try { fs.writeFileSync(PID_FILE, String(process.pid)); } catch { /* noop */ }
 
+  // broadcast poller: deliver admin /api/bot-broadcast writes (10s cadence);
+  // one immediate run catches a pending write that landed while we were down
+  broadcastTick(token).catch((e) => log(`broadcastTick: ${e.message}`));
+  setInterval(() => broadcastTick(token).catch(() => {}), BROADCAST_POLL_MS).unref?.();
+
   const me = await fetch(`${TG_BASE}/bot${token}/getMe`, { signal: AbortSignal.timeout(8_000) })
     .then((r) => r.json())
     .catch(() => null);
@@ -1932,6 +2105,7 @@ async function main() {
       if (cbq?.message?.chat?.id != null && cbq.data) {
         const chatId = cbq.message.chat.id;
         const messageId = cbq.message.message_id;
+        ensureUser(chatId, cbq.from); // broadcast registry
         bot
           .handleCallback(chatId, cbq.data, messageId, cbq.id)
           .catch((e) => log(`callback error: ${e.message}`));
@@ -1941,6 +2115,7 @@ async function main() {
       const msg = u.message;
       if (!msg?.text) continue;
       const chatId = msg.chat?.id;
+      ensureUser(chatId, msg.from); // broadcast registry
       // fire-and-forget so new links keep arriving (and queueing) while busy
       bot.handleText(chatId, msg.text).catch((e) => {
         log(`update error: ${e.message}`);
