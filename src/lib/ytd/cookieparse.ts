@@ -64,8 +64,7 @@ function normDomain(raw: string | undefined): string {
   let d = (raw ?? "").trim().toLowerCase().replace(/^\*/, "");
   if (!d) return ".youtube.com";
   if (!d.includes(".")) return ".youtube.com";
-  if (d.startsWith(".")) return d;
-  return YT_DOMAIN_RE.test(d) ? `.${d}` : `.${d}`; // leading dot → include subdomains
+  return d.startsWith(".") ? d : `.${d}`; // leading dot → include subdomains
 }
 
 function normName(name: string): string {

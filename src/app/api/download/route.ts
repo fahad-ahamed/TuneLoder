@@ -119,7 +119,8 @@ export async function POST(req: NextRequest) {
 
     // AUTO-CLEAN: temp/converted copies are deleted shortly after serving.
     // The engine cache copy (data/audio) is NOT — the sweeper's cache TTL
-    // (60 min) owns it, so repeat downloads still land on the cache.
+    // (180 min default, AUDIO_CACHE_TTL_MIN env) owns it, so repeat downloads
+    // still land on the cache.
     const isCacheCopy = mp3File.startsWith(AUDIO_CACHE_DIR);
     const cleanupFile = mp3File; // narrowed const for the stream callbacks
     const cleanup = (ms: number) => {

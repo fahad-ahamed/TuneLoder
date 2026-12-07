@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isAdminRequest } from "@/lib/ytd/admin";
-import { getSettings, saveSettings, type EngineSettings } from "@/lib/ytd/settings";
+import { getSettings, saveSettings, type EngineSettings, type BrandingSettings } from "@/lib/ytd/settings";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -81,6 +81,29 @@ export async function POST(req: NextRequest) {
     patch.auth = {
       manualCookies: body.auth.manualCookies === undefined ? current.auth.manualCookies : body.auth.manualCookies === true,
       signIn: body.auth.signIn === undefined ? current.auth.signIn : body.auth.signIn === true,
+    };
+  }
+
+  if (body.branding !== undefined && typeof body.branding === "object") {
+    // per-key merge; every value validated — an invalid hex keeps the current
+    // one (getSettings also re-validates on read, so a bad value can never
+    // reach the pages or the bot)
+    const b = body.branding as Partial<BrandingSettings>;
+    const HEX = /^#[0-9a-fA-F]{6}$/;
+    const hex = (v: unknown, cur: string) =>
+      v === undefined ? cur : HEX.test(String(v).trim()) ? String(v).trim().toLowerCase() : cur;
+    const name =
+      b.name === undefined
+        ? current.branding.name
+        : typeof b.name === "string" && b.name.replace(/\s+/g, " ").trim()
+          ? b.name.replace(/[\r\n\t]+/g, " ").trim().slice(0, 40)
+          : current.branding.name;
+    patch.branding = {
+      name,
+      acc: hex(b.acc, current.branding.acc),
+      acc2: hex(b.acc2, current.branding.acc2),
+      bgDark: hex(b.bgDark, current.branding.bgDark),
+      bgLight: hex(b.bgLight, current.branding.bgLight),
     };
   }
 

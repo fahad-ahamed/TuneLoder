@@ -81,6 +81,9 @@ export default function AdminPage() {
   const [password, setPassword] = useState("");
   const [loggingIn, setLoggingIn] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  // project name from settings.branding — header/footer render it, /admin →
+  // Branding changes it (onBrand flows down from the dashboard)
+  const [brand, setBrand] = useState("TuneLoad");
 
   useEffect(() => {
     fetch("/api/admin/auth")
@@ -91,6 +94,20 @@ export default function AdminPage() {
       })
       .catch(() => {})
       .finally(() => setBooting(false));
+    fetch("/api/status")
+      .then((r) => r.json())
+      .then((d) => {
+        const b = d?.branding ?? d?.settings?.branding;
+        if (!b) return;
+        setBrand(b.name);
+        document.title = `${b.name} — Admin`;
+        const el = document.documentElement;
+        el.style.setProperty("--brand-acc", b.acc);
+        el.style.setProperty("--brand-acc2", b.acc2);
+        el.style.setProperty("--brand-bg-dark", b.bgDark);
+        el.style.setProperty("--brand-bg-light", b.bgLight);
+      })
+      .catch(() => {});
   }, []);
 
   const login = async () => {
@@ -124,20 +141,20 @@ export default function AdminPage() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-zinc-100 dark:bg-zinc-950 text-foreground selection:bg-rose-500/30">
+    <div className="min-h-screen flex flex-col page-bg text-foreground">
       <div className="pointer-events-none fixed inset-0 overflow-hidden">
-        <div className="absolute -top-40 left-1/2 -translate-x-1/2 h-[420px] w-[680px] rounded-full bg-rose-600/15 blur-[120px]" />
-        <div className="absolute bottom-0 right-0 h-[300px] w-[400px] rounded-full bg-orange-500/10 blur-[110px]" />
+        <div className="absolute -top-40 left-1/2 -translate-x-1/2 h-[420px] w-[680px] rounded-full brand-tint blur-[120px]" />
+        <div className="absolute bottom-0 right-0 h-[300px] w-[400px] rounded-full brand-tint-weak blur-[110px]" />
       </div>
 
       <header className="relative z-10 border-b border-border/60">
         <div className="mx-auto max-w-5xl px-4 sm:px-6 h-16 flex items-center justify-between">
           <a href="/" className="flex items-center gap-2.5">
-            <div className="h-9 w-9 rounded-xl bg-gradient-to-br from-rose-500 to-red-700 grid place-items-center shadow-lg shadow-rose-900/40">
+            <div className="h-9 w-9 rounded-xl brand-grad grid place-items-center brand-shadow">
               <Music4 className="h-5 w-5 text-white" />
             </div>
             <div className="leading-tight">
-              <div className="font-bold tracking-tight text-[17px]">TuneLoad Admin</div>
+              <div className="font-bold tracking-tight text-[17px]">{brand} Admin</div>
               <div className="text-[11px] text-muted-foreground/80 font-medium">Control room</div>
             </div>
           </a>
@@ -163,7 +180,7 @@ export default function AdminPage() {
             <Loader2 className="h-6 w-6 animate-spin" />
           </div>
         ) : authed ? (
-          <AdminDashboard onPasswordCustom={() => setCustomPassword(true)} />
+          <AdminDashboard onPasswordCustom={() => setCustomPassword(true)} onBrand={setBrand} />
         ) : (
           <LoginCard
             password={password}
@@ -176,9 +193,9 @@ export default function AdminPage() {
         )}
       </main>
 
-      <footer className="relative z-10 mt-auto border-t border-border/60 bg-zinc-100/80 dark:bg-zinc-950/80 backdrop-blur">
+      <footer className="relative z-10 mt-auto border-t border-border/60 page-glass">
         <div className="mx-auto max-w-5xl px-4 sm:px-6 h-14 flex items-center justify-between text-xs text-muted-foreground/70">
-          <span className="font-medium text-muted-foreground/80">TuneLoad Admin</span>
+          <span className="font-medium text-muted-foreground/80">{brand} Admin</span>
           <a href="/" className="hover:text-muted-foreground">← back to the site</a>
         </div>
       </footer>
@@ -208,7 +225,7 @@ function LoginCard({
   return (
     <section className="mx-auto max-w-sm mt-10">
       <div className="rounded-2xl border border-border bg-card/50 p-6 backdrop-blur">
-        <div className="h-12 w-12 rounded-xl bg-gradient-to-br from-rose-600 to-red-800 grid place-items-center shadow-lg shadow-rose-900/40 mx-auto">
+        <div className="h-12 w-12 rounded-xl brand-grad grid place-items-center brand-shadow mx-auto">
           <Lock className="h-6 w-6 text-white" />
         </div>
         <h1 className="mt-4 text-center text-xl font-bold tracking-tight">Admin login</h1>
@@ -228,7 +245,7 @@ function LoginCard({
             onChange={(e) => setPassword(e.target.value)}
             placeholder="Admin password"
             autoFocus
-            className="h-11 bg-card/80 border-border focus-visible:ring-rose-500/50 focus-visible:border-rose-600/60"
+            className="h-11 bg-card/80 border-border brand-focus"
           />
           {error && (
             <p className="text-sm font-medium text-red-600 dark:text-red-400 text-center">
@@ -238,7 +255,7 @@ function LoginCard({
           <Button
             type="submit"
             disabled={busy || !password.trim()}
-            className="w-full h-11 font-semibold bg-gradient-to-r from-rose-500 to-red-600 hover:from-rose-400 hover:to-red-500 text-white shadow-lg shadow-rose-900/40"
+            className="w-full h-11 font-semibold brand-grad brand-shadow"
           >
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
             <span className="ml-1.5">{busy ? "Checking…" : "Unlock"}</span>
@@ -259,7 +276,7 @@ function LoginCard({
 /* dashboard                                                           */
 /* ------------------------------------------------------------------ */
 
-function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) {
+function AdminDashboard({ onPasswordCustom, onBrand }: { onPasswordCustom: () => void; onBrand: (name: string) => void }) {
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [cookieSets, setCookieSets] = useState<CookieSet[]>([]);
   const [cookieText, setCookieText] = useState("");
@@ -286,6 +303,58 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
   const [spCookie, setSpCookie] = useState("");
   const [spPreview, setSpPreview] = useState<string | null>(null);
   const [spBusy, setSpBusy] = useState(false);
+  // branding (project name + colour grading) — applied site-wide + to the bot
+  const [brandName, setBrandName] = useState("TuneLoad");
+  const [brandAcc, setBrandAcc] = useState("#f43f5e");
+  const [brandAcc2, setBrandAcc2] = useState("#e11d48");
+  const [brandBgDark, setBrandBgDark] = useState("#09090b");
+  const [brandBgLight, setBrandBgLight] = useState("#fafafa");
+  const [brandBusy, setBrandBusy] = useState(false);
+  const brandSeeded = useRef(false);
+
+  const applyBranding = useCallback((b: { acc: string; acc2: string; bgDark: string; bgLight: string }) => {
+    const el = document.documentElement;
+    el.style.setProperty("--brand-acc", b.acc);
+    el.style.setProperty("--brand-acc2", b.acc2);
+    el.style.setProperty("--brand-bg-dark", b.bgDark);
+    el.style.setProperty("--brand-bg-light", b.bgLight);
+  }, []);
+
+  const saveBranding = async (override?: { name?: string; acc: string; acc2: string; bgDark: string; bgLight: string }) => {
+    setBrandBusy(true);
+    try {
+      const payload = override ?? {
+        name: brandName,
+        acc: brandAcc,
+        acc2: brandAcc2,
+        bgDark: brandBgDark,
+        bgLight: brandBgLight,
+      };
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ branding: payload }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error ?? "Failed");
+      const b = data.settings?.branding;
+      if (b) {
+        setBrandName(b.name);
+        setBrandAcc(b.acc);
+        setBrandAcc2(b.acc2);
+        setBrandBgDark(b.bgDark);
+        setBrandBgLight(b.bgLight);
+        onBrand(b.name);
+        applyBranding(b);
+        document.title = `${b.name} — Admin`;
+      }
+      toast.success("Saved — website ও Telegram bot-এ apply হয়েছে");
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBrandBusy(false);
+    }
+  };
   const [setBusy, setSetBusy] = useState(false);
   const [formDirty, setFormDirty] = useState(false);
   const refreshTimer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -309,6 +378,17 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
       .then((d) => {
         setStatus(d);
         hydrateSettings(d?.settings);
+        const b = d?.settings?.branding;
+        if (b && !brandSeeded.current) {
+          brandSeeded.current = true;
+          onBrand(b.name);
+          setBrandName(b.name);
+          setBrandAcc(b.acc);
+          setBrandAcc2(b.acc2);
+          setBrandBgDark(b.bgDark);
+          setBrandBgLight(b.bgLight);
+          document.title = `${b.name} — Admin`;
+        }
       })
       .catch(() => setStatus(null));
     fetch("/api/cookies")
@@ -480,7 +560,9 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
           maxConcurrency: Number(conc) || 0,
           botParallel: Number(botPar) || 2,
           proxyUrl: proxy.trim(),
-          runGapMs: Number(gap) || 900,
+          // typed 0 must stay 0 (the old `Number(gap) || 900` silently turned it into 900);
+          // empty/NaN → 900 fallback
+          runGapMs: gap.trim() !== "" && Number.isFinite(Number(gap)) ? Math.floor(Number(gap)) : 900,
           autoPrefetchPlaylist: prefetch,
           delivery,
           playlistDelivery: plDelivery,
@@ -554,7 +636,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
       {/* engine status */}
       <section className="rounded-2xl border border-border bg-card/50 p-5">
         <div className="flex items-center gap-2">
-          <ListMusic className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+          <ListMusic className="h-4 w-4 brand-text" />
           <h2 className="text-sm font-semibold">Engine status</h2>
           <Button
             variant="ghost"
@@ -613,14 +695,9 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
           </Badge>
         </div>
         <p className="mt-2 text-xs leading-relaxed text-muted-foreground/80">
-          Spotify-এর নিজের অডিও DRM-দ্বারা সুরক্ষিত — কেউ সেটা সরাসরি নামাতে পারে না। TuneLoad-এর
-          Spotify মোড তাই Spotify-র <b>পাবলিক metadata</b> (গানের নাম, শিল্পী, কভার) পড়ে সেটার
-          সেরা মিল ইউটিউবে খুঁজে আপনার একই ইঞ্জিন দিয়ে MP3 বানায়। এই sp_dc cookie দিলে বড়
-          playlist-এর metadata ও matching আরও নিখুঁত হয় (web API fallback) — না দিলেও সব
-          track/album/playlist কাজ করবে।
-          <br />
-          <b>কীভাবে পাবেন?</b> ব্রাউজারে spotify.com-এ লগইন করে DevTools → Application → Cookies →
-          <span className="font-mono"> sp_dc</span> ভ্যালুটা কপি করে এখানে পেস্ট করুন।
+          Spotify link → গানের নাম পড়ে YouTube-এ match করে MP3 বানায়। sp_dc cookie দিলে বড়
+          playlist-এ matching আরও নিখুঁত হয়। পাবেন: spotify.com → DevTools → Application →
+          Cookies → <span className="font-mono">sp_dc</span>।
         </p>
         <div className="mt-3 flex gap-2">
           <Input
@@ -633,7 +710,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
           <Button
             disabled={spBusy || !spCookie.trim()}
             onClick={() => saveSpCookie(false)}
-            className="h-10 px-4 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-white"
+            className="h-10 px-4 brand-grad"
           >
             {spBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save"}
           </Button>
@@ -648,12 +725,88 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
         </div>
       </section>
 
+      {/* branding — project name + colour grading (site + bot) */}
+      <section className="rounded-2xl border border-border bg-card/50 p-5">
+        <div className="flex items-center gap-2">
+          <Music4 className="h-4 w-4 brand-text" />
+          <h2 className="text-sm font-semibold">Branding</h2>
+          <Badge variant="outline" className="ml-auto brand-badge brand-text text-[10px]">
+            site + bot
+          </Badge>
+        </div>
+        <p className="mt-2 text-xs text-muted-foreground/80">
+          Project name আর রঙ — website ও Telegram bot দুই জায়গাতেই apply হয়।
+        </p>
+        <label className="mt-3 block text-xs font-semibold text-foreground/80">Project name</label>
+        <Input
+          value={brandName}
+          onChange={(e) => setBrandName(e.target.value)}
+          placeholder="TuneLoad"
+          className="mt-1.5 h-10 bg-card/70 border-border"
+        />
+        <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-3">
+          {([
+            ["Accent 1", brandAcc, setBrandAcc],
+            ["Accent 2", brandAcc2, setBrandAcc2],
+            ["Dark bg", brandBgDark, setBrandBgDark],
+            ["Light bg", brandBgLight, setBrandBgLight],
+          ] as const).map(([label, val, set]) => (
+            <div key={label}>
+              <label className="text-[10px] font-semibold text-muted-foreground">{label}</label>
+              <input
+                type="color"
+                value={val}
+                onChange={(e) => set(e.target.value)}
+                className="mt-1 h-10 w-full cursor-pointer rounded-lg border border-border bg-card/70"
+              />
+            </div>
+          ))}
+        </div>
+        <div className="mt-3 flex flex-wrap gap-2">
+          {([
+            ["Rose", "#f43f5e", "#e11d48"],
+            ["Blue", "#3b82f6", "#2563eb"],
+            ["Green", "#10b981", "#059669"],
+            ["Purple", "#8b5cf6", "#7c3aed"],
+            ["Orange", "#f97316", "#ea580c"],
+            ["Teal", "#14b8a6", "#0d9488"],
+          ] as const).map(([name, a1, a2]) => (
+            <button
+              key={name}
+              onClick={() => { setBrandAcc(a1); setBrandAcc2(a2); }}
+              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold text-white border border-border"
+              style={{ backgroundImage: `linear-gradient(90deg, ${a1}, ${a2})` }}
+              aria-label={`${name} preset`}
+            >
+              {name}
+            </button>
+          ))}
+        </div>
+        <div className="mt-3 flex gap-2">
+          <Button
+            onClick={() => saveBranding()}
+            disabled={brandBusy || !brandName.trim()}
+            className="h-9 px-4 brand-bg font-semibold"
+          >
+            {brandBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save"}
+          </Button>
+          <Button
+            variant="outline"
+            disabled={brandBusy}
+            onClick={() => saveBranding({ name: brandName, acc: "#f43f5e", acc2: "#e11d48", bgDark: "#09090b", bgLight: "#fafafa" })}
+            className="h-9 px-3"
+          >
+            Reset colours
+          </Button>
+        </div>
+      </section>
+
       {/* engine settings (live) */}
       <section className="rounded-2xl border border-border bg-card/50 p-5">
         <div className="flex items-center gap-2">
-          <SlidersHorizontal className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+          <SlidersHorizontal className="h-4 w-4 brand-text" />
           <h2 className="text-sm font-semibold">Engine settings</h2>
-          <Badge variant="outline" className="ml-auto border-rose-300 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 text-[10px]">
+          <Badge variant="outline" className="ml-auto brand-badge brand-text text-[10px]">
             live · no restart
           </Badge>
         </div>
@@ -670,16 +823,8 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
               </span>
             </label>
             <p className="text-[10px] text-muted-foreground/70 mt-0.5 leading-relaxed">
-              How many yt-dlp jobs run in parallel (0 = auto: 2 with cookies, 4 without). Higher =
-              faster but YouTube throttles harder. The number saved here overrides the server env
-              <span className="font-mono"> MAX_CONCURRENCY</span> instantly — no restart needed.
-              <br />
-              <b>এটা আসলে কী?</b> সার্ভারের yt-dlp engine একসাথে কতটা ডাউনলোড চালাবে — ওয়েবসাইট
-              আর bot মিলে একই সীমা ভাগ করে নেয়। বেশি দিলে দ্রুত হবে, কিন্তু YouTube একই IP থেকে
-              অনেক request দেখলে rate-limit করতে পারে — cookie থাকলে <b>২–৩</b> রাখাই ভালো।
-              <br />
-              <b>Bot-এর নিজস্ব parallel আলাদা সেটিং:</b> নিচের <b>Bot queue parallel</b> — সেটাও
-              দেখুন।
+              yt-dlp একসাথে কত ডাউনলোড চালাবে (0 = auto: cookie থাকলে ২, না থাকলে ৪)। বেশি =
+              দ্রুত, কিন্তু YouTube throttle করতে পারে।
             </p>
             <Input
               type="number"
@@ -687,7 +832,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
               max={8}
               value={conc}
               onChange={(e) => { setConc(e.target.value); setFormDirty(true); }}
-              className="mt-2 h-10 bg-card/70 border-border font-mono text-sm focus-visible:ring-rose-500/50"
+              className="mt-2 h-10 bg-card/70 border-border font-mono text-sm "
             />
           </div>
           <div>
@@ -695,14 +840,8 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
               Bot queue parallel · bot একসাথে কয়টা ট্র্যাক নামাবে (1–4)
             </label>
             <p className="text-[10px] text-muted-foreground/70 mt-0.5 leading-relaxed">
-              Telegram bot-এর queue একসাথে কতটা ট্র্যাকের ডাউনলোড+encode চালাবে। আপলোড সবসময়
-              পরপর (সিরিয়াল) হয় — তাই ২ দিলে একটা ট্র্যাক Telegram-এ যাওয়ার সময় পরেরটা নামতে
-              শুরু করে: throughput প্রায় ২ গুণ, RAM খরচ সামান্য বাড়ে।
-              <br />
-              <b>এটা আসলে কী?</b> ডিফল্ট <b>২</b> — 1GB RAM VPS-এর জন্য নিরাপদ সুইট-স্পট। আগে এটা
-              কোডে ১-এ আটকে ছিল (পুরনো swap-thrash সমস্যার পর) আর admin panel-এ দেখাত না — এখন
-              এখানে বদলালেই পরের queue run থেকে কাজ করবে, restart লাগে না। <b>৪</b> দিলে আরও
-              দ্রুত, কিন্তু 1GB RAM-এ ঝুঁকিপূর্ণ — শুধু 2GB+ RAM-এ দিন।
+              Bot queue-তে একসাথে কত ট্র্যাক নামবে। বাড়ালে playlist দ্রুত হয় — 1GB RAM-এ ২,
+              2GB+ হলে ৪।
             </p>
             <Input
               type="number"
@@ -710,7 +849,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
               max={4}
               value={botPar}
               onChange={(e) => { setBotPar(e.target.value); setFormDirty(true); }}
-              className="mt-2 h-10 bg-card/70 border-border font-mono text-sm focus-visible:ring-rose-500/50"
+              className="mt-2 h-10 bg-card/70 border-border font-mono text-sm "
             />
           </div>
           <div>
@@ -718,33 +857,22 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
               Download proxy (ঐচ্ছিক) · YouTube IP-block এর সমাধান
             </label>
             <p className="text-[10px] text-muted-foreground/70 mt-0.5 leading-relaxed">
-              YouTube এই সার্ভারের IP (datacenter) bot হিসেবে flag করলে সব ডাউনলোড
-              "Sign in to confirm you're not a bot" / খালি formats দেয় — এই প্যানেলের কোনো
-              সেটিং তাতে কাজে লাগে না। তখন এখানে একটা proxy URL দিলে সব yt-dlp কল সেটার
-              মধ্যে দিয়ে যাবে (ভিন্ন IP = পরিষ্কার শুরু)। ফরম্যাট:
-              <span className="font-mono"> http://user:pass@host:port</span> অথবা{" "}
-              <span className="font-mono">socks5://user:pass@host:port</span> — সবচেয়ে ভালো
-              কাজ করে residential/mobile proxy। খালি = বন্ধ। সেভ করলেই পরের ডাউনলোড থেকে
-              কাজ করবে, restart লাগে না। খারাপ proxy দিলে ডাউনলোড ফেল করবে — মুছে ফেললেই
-              আগের অবস্থায় ফিরে যাবে।
+              YouTube IP flag করলে proxy দিন —{" "}
+              <span className="font-mono">http://user:pass@host:port</span>। খালি = বন্ধ।
             </p>
             <Input
               type="text"
               placeholder="socks5://user:pass@host:port (খালি = বন্ধ)"
               value={proxy}
               onChange={(e) => { setProxy(e.target.value); setFormDirty(true); }}
-              className="mt-2 h-10 bg-card/70 border-border font-mono text-sm focus-visible:ring-rose-500/50"
+              className="mt-2 h-10 bg-card/70 border-border font-mono text-sm "
             />
           </div>
           <div>
             <label className="text-xs font-semibold text-foreground/80">Gap between runs (ms) · প্রতি ডাউনলোডের মাঝে বিরতি</label>
             <p className="text-[10px] text-muted-foreground/70 mt-0.5 leading-relaxed">
-              Anti rate-limit pacing: breathing room between engine runs (200–10000). Raise it if
-              YouTube starts rejecting mid-playlist.
-              <br />
-              <b>এটা আসলে কী?</b> একটা ডাউনলোড শেষ হয়ে পরেরটা শুরু হওয়ার আগে ইঞ্জিন যত মিলিসেকেন্ড
-              অপেক্ষা করবে — ডিফল্ট <b>২৫০</b>। এটা মিলিসেকেন্ড, সেকেন্ড না (২৫০ = চতুর্থাংশ সেকেন্ড)।
-              YouTube বাধা দিতে শুরু করলে এই সংখ্যা বাড়াবেন (যেমন ৫০০–১০০০)।
+              এক ডাউনলোড শেষ হয়ে পরেরটার আগে কত ms অপেক্ষা (ডিফল্ট ২৫০)। YouTube বাধা দিতে
+              শুরু করলে বাড়ান (৫০০–১০০০)।
             </p>
             <Input
               type="number"
@@ -753,7 +881,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
               step={100}
               value={gap}
               onChange={(e) => { setGap(e.target.value); setFormDirty(true); }}
-              className="mt-2 h-10 bg-card/70 border-border font-mono text-sm focus-visible:ring-rose-500/50"
+              className="mt-2 h-10 bg-card/70 border-border font-mono text-sm "
             />
           </div>
           <div>
@@ -768,7 +896,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
                   key={m}
                   onClick={() => { setDelivery(m); setFormDirty(true); }}
                   className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                    delivery === m ? "bg-rose-600 text-white" : "text-muted-foreground hover:text-foreground"
+                    delivery === m ? "brand-bg" : "text-muted-foreground hover:text-foreground"
                   }`}
                   aria-pressed={delivery === m}
                 >
@@ -780,12 +908,8 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
           <div>
             <label className="text-xs font-semibold text-foreground/80">Playlist delivery · প্লেলিস্ট ডাউনলোড</label>
             <p className="text-[10px] text-muted-foreground/70 mt-0.5 leading-relaxed">
-              Chrome asks “Download multiple files?” for separate files and silently drops ALL but
-              the first if you don't tap Allow. One ZIP = one click = always works.
-              <br />
-              <b>ZIP (সুপারিশযোগ্য):</b> এক click-এ পুরো playlist একটাই .zip ফাইলে — সব ব্রাউজার/ফোনে কাজ করে।
-              <b>Separate MP3s:</b> প্রতিটা ট্র্যাক আলাদা ফাইল — Chrome “Download multiple files?” জিজ্ঞেস
-              করবে, Allow না চাপলে প্রথমটা ছাড়া বাকিগুলো নিঃশব্দে বাদ পড়ে।
+              ZIP সব ব্রাউজার/ফোনে নিরাপদ (এক click = এক ফাইল); Separate MP3s-এ Chrome বারবার
+              অনুমতি চায় এবং না দিলে বাকিগুলো বাদ পড়ে।
             </p>
             <div className="mt-2 inline-flex rounded-xl border border-border bg-card/70 p-1 gap-1">
               {(["zip", "separate"] as const).map((m) => (
@@ -793,7 +917,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
                   key={m}
                   onClick={() => { setPlDelivery(m); setFormDirty(true); }}
                   className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                    plDelivery === m ? "bg-rose-600 text-white" : "text-muted-foreground hover:text-foreground"
+                    plDelivery === m ? "brand-bg" : "text-muted-foreground hover:text-foreground"
                   }`}
                   aria-pressed={plDelivery === m}
                 >
@@ -826,7 +950,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
           onClick={saveEngineSettings}
           disabled={setBusy}
           size="sm"
-          className="mt-4 bg-rose-600 hover:bg-rose-500 text-white font-semibold"
+          className="mt-4 brand-bg font-semibold"
         >
           {setBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <SlidersHorizontal className="h-4 w-4" />}
           Save engine settings
@@ -837,7 +961,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
       {/* auth systems — admin's on/off switches */}
       <section className="rounded-2xl border border-border bg-card/50 p-5">
         <div className="flex items-center gap-2">
-          <KeyRound className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+          <KeyRound className="h-4 w-4 brand-text" />
           <h2 className="text-sm font-semibold">Auth systems</h2>
           {signin?.activeSystem === "armed" && (
             <Badge variant="outline" className="ml-auto border-emerald-300 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-600 dark:text-emerald-400 text-[10px]">
@@ -846,7 +970,8 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
           )}
         </div>
         <p className="mt-2 text-xs leading-relaxed text-muted-foreground/80">
-          দুইটা সিস্টেম — আপনার ইচ্ছামতো যেকোনোটা চালু/বন্ধ করুন। <b>দুটোই চালু থাকলে AUTO</b>: engine আগে সাইন-ইন সেশন, তারপর ম্যানুয়াল cookie set চেষ্টা করে — যেটা কাজ করে, পরেরবার সেটাতেই stick করে। একটা বন্ধ থাকলে বাকি সিস্টেমটাই চলে; দুটোই বন্ধ = লগইন ছাড়া (guest) মোড। বদল পরের ডাউনলোড থেকেই কাজ করে (restart লাগে না)।
+          <b>দুটোই চালু থাকলে:</b> আগে সাইন-ইন সেশন, পরে cookie set — যেটা কাজ করে সেটাতেই
+          stick করে।
         </p>
         <div className="mt-3 grid sm:grid-cols-2 gap-2">
           {[
@@ -898,7 +1023,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
       {/* direct sign-in (cookies-less login) */}
       <section className="rounded-2xl border border-border bg-card/50 p-5">
         <div className="flex items-center gap-2">
-          <KeyRound className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+          <KeyRound className="h-4 w-4 brand-text" />
           <h2 className="text-sm font-semibold">YouTube সাইন-ইন (Direct sign-in)</h2>
           {signin?.signedIn && (
             <Badge variant="outline" className="ml-auto border-emerald-300 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-600 dark:text-emerald-400 text-[10px]">
@@ -907,7 +1032,8 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
           )}
         </div>
         <p className="mt-2 text-xs leading-relaxed text-muted-foreground/80">
-          cookies.txt ফাইল না নামিয়েও আপনার YouTube লগইন সরাসরি বসাতে পারেন — লগইন সেশনের cookie লাইনটা এখানে paste করলেই হয় (ফরম্যাট অটো-ডিটেক্ট: header · cookies.txt · JSON)।
+          YouTube লগইন সেশনের cookie লাইন এখানে paste করুন — ফরম্যাট অটো-ডিটেক্ট (header ·
+          cookies.txt · JSON)।
         </p>
         <ol className="mt-3 space-y-1.5 text-[11px] leading-relaxed text-muted-foreground/90 list-none">
           <li><b className="text-foreground/90">১.</b> আপনার ব্রাউজারে <span className="font-mono text-foreground/90">youtube.com</span> খুলুন এবং যেই Google account দিয়ে ডাউনলোড করতে চান সেটায় Sign in করুন।</li>
@@ -915,11 +1041,12 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
           <li><b className="text-foreground/90">৩.</b> নিচের বাক্সে Paste করে <b>সাইন-ইন সেভ করুন</b> চাপুন — ব্যস! এরপর engine সাইন-ইন সেশন দিয়েই ডাউনলোড করবে।</li>
         </ol>
         <p className="mt-2 text-[10px] leading-relaxed text-muted-foreground/70">
-          মোবাইল হলে ডেস্কটপ ব্রাউজারে করুন (F12 নেই)। নিরাপত্তা: সেশন শুধু এই সার্ভারে <span className="font-mono">data/cookies/</span>-এ (mode 0600) থাকে, Sign out-এ মুছে যায়। সতর্কতা: YouTube-এর নিয়মে ডাউনলোডে ব্যবহৃত অ্যাকাউন্টে সাময়িক বিধিনিষেধ আসতে পারে — মূল নয়, একটি আলাদা/সেকেন্ডারি Google account ব্যবহার করাই ভালো।
+          মোবাইলে F12 নেই — ডেস্কটপ ব্রাউজারে করুন। নিরাপত্তার জন্য আলাদা/সেকেন্ডারি Google
+          account ব্যবহার করাই ভালো।
         </p>
 
         {signin?.sets?.length ? (
-          <div className="mt-3 rounded-xl border border-border divide-y divide-zinc-800/70">
+          <div className="mt-3 rounded-xl border border-border divide-y divide-border">
             {signin.sets.map((s) => (
               <div key={s.id} className="flex items-center gap-3 px-3.5 py-2.5">
                 <div className={`h-2 w-2 rounded-full shrink-0 ${s.verify ? (s.verify.ok ? "bg-emerald-400" : "bg-red-500") : "bg-emerald-400"}`} />
@@ -942,7 +1069,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
                   variant="outline"
                   disabled={verifyBusy !== null}
                   onClick={() => verifySets(s.id)}
-                  className="h-7 px-2.5 border-border bg-card/60 hover:bg-zinc-100 dark:hover:bg-zinc-900"
+                  className="h-7 px-2.5 border-border bg-card/60 hover:bg-secondary"
                 >
                   {verifyBusy === s.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />} যাচাই
                 </Button>
@@ -959,7 +1086,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
           </div>
         ) : (
           <div className="mt-3 rounded-xl border border-dashed border-border px-3.5 py-2.5 text-[11px] text-muted-foreground/80">
-            এখনো কোনো সাইন-ইন সেশন নেই — উপরের ৩ ধাপ করলেই engine লগইন অবস্থায় ডাউনলোড করবে (bot-check বাইপাস)।
+            কোনো সেশন নেই — উপরের ৩ ধাপ করলেই হবে।
           </div>
         )}
 
@@ -968,13 +1095,13 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
           onChange={(e) => setSigninText(e.target.value)}
           placeholder="cookie: SID=…; HSID=…; SSID=…; SAPISID=…; …  অথবা cookies.txt / JSON paste করুন"
           rows={5}
-          className="mt-3 w-full rounded-xl border border-border bg-card/70 p-3 font-mono text-[11px] text-foreground/80 placeholder:text-muted-foreground/60 focus:outline-none focus:ring-1 focus:ring-rose-600/60"
+          className="mt-3 w-full rounded-xl border border-border bg-card/70 p-3 font-mono text-[11px] text-foreground/80 placeholder:text-muted-foreground/60 focus:outline-none focus:ring-1 focus:ring-[color:var(--brand-acc)]/70"
         />
         <Button
           onClick={saveSignIn}
           disabled={!signinText.trim() || signinBusy}
           size="sm"
-          className="bg-rose-600 hover:bg-rose-500 text-white font-semibold"
+          className="brand-bg font-semibold"
         >
           {signinBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
           সাইন-ইন সেভ করুন
@@ -983,7 +1110,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
 
       <section className="rounded-2xl border border-border bg-card/50 p-5">
         <div className="flex items-center gap-2">
-          <ShieldCheck className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+          <ShieldCheck className="h-4 w-4 brand-text" />
           <h2 className="text-sm font-semibold">YouTube cookie sets</h2>
           {cookieSets.length > 0 && (
             <Badge variant="outline" className="ml-auto border-emerald-300 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-600 dark:text-emerald-400 text-[10px]">
@@ -992,13 +1119,12 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
           )}
         </div>
         <p className="mt-2 text-xs leading-relaxed text-muted-foreground/80">
-          If YouTube rejects one set (expired, rate-limited), the engine automatically switches to
-          the next working set. Export cookies.txt from a signed-in browser (“Get cookies.txt
-          LOCALLY” extension) and paste it below — as many sets as you like. (ম্যানুয়াল সিস্টেম — চালু/বন্ধ করতে উপরের "Auth systems" ব্যবহার করুন।)
+          cookies.txt (“Get cookies.txt LOCALLY” extension) paste করুন — YouTube একটা রিজেক্ট
+          করলে পরের সেটে অটো-সুইচ হয়।
         </p>
 
         {cookieSets.length > 0 && (
-          <div className="mt-3 rounded-xl border border-border divide-y divide-zinc-800/70">
+          <div className="mt-3 rounded-xl border border-border divide-y divide-border">
             {cookieSets.map((s) => (
               <div key={s.id} className="flex items-center gap-3 px-3.5 py-2.5">
                 <div className={`h-2 w-2 rounded-full shrink-0 ${s.verify ? (s.verify.ok ? "bg-emerald-400" : "bg-red-500") : "bg-emerald-400"}`} />
@@ -1011,7 +1137,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
                       </span>
                     )}
                     {cookieSets.length > 1 && (
-                      <button onClick={() => verifySets()} disabled={verifyBusy !== null} className="ml-2 text-[10px] text-muted-foreground hover:text-rose-600 disabled:opacity-50">
+                      <button onClick={() => verifySets()} disabled={verifyBusy !== null} className="ml-2 text-[10px] text-muted-foreground hover:text-[var(--brand-acc)] disabled:opacity-50">
                         {verifyBusy === -1 ? "সব যাচাই চলছে…" : "· সব যাচাই"}
                       </button>
                     )}
@@ -1026,7 +1152,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
                   variant="outline"
                   disabled={verifyBusy !== null}
                   onClick={() => verifySets(s.id)}
-                  className="h-7 px-2.5 border-border bg-card/60 hover:bg-zinc-100 dark:hover:bg-zinc-900"
+                  className="h-7 px-2.5 border-border bg-card/60 hover:bg-secondary"
                 >
                   {verifyBusy === s.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />} যাচাই
                 </Button>
@@ -1048,13 +1174,13 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
           onChange={(e) => setCookieText(e.target.value)}
           placeholder="# Netscape HTTP Cookie File …"
           rows={5}
-          className="mt-3 w-full rounded-xl border border-border bg-card/70 p-3 font-mono text-[11px] text-foreground/80 placeholder:text-muted-foreground/60 focus:outline-none focus:ring-1 focus:ring-rose-600/60"
+          className="mt-3 w-full rounded-xl border border-border bg-card/70 p-3 font-mono text-[11px] text-foreground/80 placeholder:text-muted-foreground/60 focus:outline-none focus:ring-1 focus:ring-[color:var(--brand-acc)]/70"
         />
         <Button
           onClick={addCookieSet}
           disabled={!cookieText.trim() || ckBusy}
           size="sm"
-          className="bg-rose-600 hover:bg-rose-500 text-white font-semibold"
+          className="brand-bg font-semibold"
         >
           {ckBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
           Add cookie set
@@ -1064,7 +1190,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
       {/* telegram bot */}
       <section className="rounded-2xl border border-border bg-card/50 p-5">
         <div className="flex items-center gap-2">
-          <Bot className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+          <Bot className="h-4 w-4 brand-text" />
           <h2 className="text-sm font-semibold">Telegram bot</h2>
           {tg?.connected && (
             <Badge
@@ -1097,7 +1223,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
                   <summary className="text-[11px] text-muted-foreground/70 cursor-pointer hover:text-muted-foreground">
                     bot log tail
                   </summary>
-                  <pre className="mt-1.5 max-h-32 overflow-auto rounded-lg bg-zinc-100/80 dark:bg-zinc-950/80 p-2 text-[10px] leading-relaxed text-muted-foreground/80 whitespace-pre-wrap">
+                  <pre className="mt-1.5 max-h-32 overflow-auto rounded-lg page-glass p-2 text-[10px] leading-relaxed text-muted-foreground/80 whitespace-pre-wrap">
                     {tg.log}
                   </pre>
                 </details>
@@ -1128,7 +1254,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
               onChange={(e) => setTgToken(e.target.value)}
               type={showTgToken ? "text" : "password"}
               placeholder="123456789:AAH…"
-              className="h-10 pr-10 bg-card/70 border-border font-mono text-xs focus-visible:ring-rose-500/50"
+              className="h-10 pr-10 bg-card/70 border-border font-mono text-xs "
             />
             <button
               type="button"
@@ -1148,7 +1274,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
               onClick={connectBot}
               disabled={!tgToken.trim() || tgBusy}
               size="sm"
-              className="bg-rose-600 hover:bg-rose-500 text-white font-semibold"
+              className="brand-bg font-semibold"
             >
               {tgBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Bot className="h-4 w-4" />}
               {tg?.connected ? "Connect & replace bot" : "Connect bot"}
@@ -1172,7 +1298,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
       <section className="grid sm:grid-cols-2 gap-4">
         <div className="rounded-2xl border border-border bg-card/50 p-5">
           <div className="flex items-center gap-2">
-            <KeyRound className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+            <KeyRound className="h-4 w-4 brand-text" />
             <h2 className="text-sm font-semibold">Change password</h2>
           </div>
           <p className="mt-2 text-xs leading-relaxed text-muted-foreground/80">
@@ -1185,13 +1311,13 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
               placeholder="New admin password"
-              className="h-10 bg-card/70 border-border focus-visible:ring-rose-500/50"
+              className="h-10 bg-card/70 border-border "
             />
             <Button
               onClick={changePassword}
               disabled={!newPassword.trim() || pwBusy}
               size="sm"
-              className="bg-rose-600 hover:bg-rose-500 text-white font-semibold"
+              className="brand-bg font-semibold"
             >
               {pwBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
               Save password
@@ -1201,7 +1327,7 @@ function AdminDashboard({ onPasswordCustom }: { onPasswordCustom: () => void }) 
 
         <div className="rounded-2xl border border-border bg-card/50 p-5">
           <div className="flex items-center gap-2">
-            <HardDrive className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+            <HardDrive className="h-4 w-4 brand-text" />
             <h2 className="text-sm font-semibold">Auto-clean</h2>
             <Badge variant="outline" className="ml-auto border-emerald-300 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-600 dark:text-emerald-400 text-[10px]">
               always on

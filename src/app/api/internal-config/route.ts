@@ -17,5 +17,6 @@ export async function GET(req: NextRequest) {
     return Response.json({ error: "forbidden" }, { status: 403 });
   }
   const s = getSettings();
-  return Response.json({ botParallel: s.botParallel, maxConcurrency: s.maxConcurrency });
+  // branding.name feeds every bot message ("TuneLoad" until renamed in /admin)
+  return Response.json({ botParallel: s.botParallel, maxConcurrency: s.maxConcurrency, branding: s.branding });
 }

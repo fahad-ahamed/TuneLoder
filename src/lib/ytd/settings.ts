@@ -28,6 +28,23 @@ export type AuthSettings = {
   signIn: boolean; // direct sign-in sessions (/admin → YouTube সাইন-ইন)
 };
 
+/**
+ * Branding — editable from /admin, applies to every entry point:
+ *   name    project name shown on the website (header/title/footer) and in
+ *           every Telegram bot message ("TuneLoad" until changed)
+ *   colours custom colour grading (admin → Theme): accent pair drives buttons,
+ *           chips, icons and gradients; bgDark/bgLight drive the page
+ *           backgrounds. All values are #rrggbb hex, validated below — an
+ *           invalid value keeps the previous one (never breaks the site).
+ */
+export type BrandingSettings = {
+  name: string;
+  acc: string;
+  acc2: string;
+  bgDark: string;
+  bgLight: string;
+};
+
 export type EngineSettings = {
   maxConcurrency: number; // 0 = auto
   botParallel: number; // bot queue workers (1-4; default 2)
@@ -37,6 +54,15 @@ export type EngineSettings = {
   delivery: "blob" | "native";
   playlistDelivery: "zip" | "separate";
   auth: AuthSettings;
+  branding: BrandingSettings;
+};
+
+export const BRANDING_DEFAULTS: BrandingSettings = {
+  name: "TuneLoad",
+  acc: "#f43f5e",
+  acc2: "#e11d48",
+  bgDark: "#09090b",
+  bgLight: "#fafafa",
 };
 
 const DEFAULTS: EngineSettings = {
@@ -48,11 +74,22 @@ const DEFAULTS: EngineSettings = {
   delivery: "blob",
   playlistDelivery: "zip",
   auth: { manualCookies: true, signIn: true },
+  branding: BRANDING_DEFAULTS,
 };
 
 function clampInt(v: unknown, min: number, max: number, fallback: number): number {
   const n = Number(v);
   return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : fallback;
+}
+
+const HEX_RE = /^#[0-9a-fA-F]{6}$/;
+function cleanHex(v: unknown, fallback: string): string {
+  const s = typeof v === "string" ? v.trim() : "";
+  return HEX_RE.test(s) ? s.toLowerCase() : fallback;
+}
+function cleanName(v: unknown, fallback: string): string {
+  const s = typeof v === "string" ? v.replace(/[\r\n\t]+/g, " ").trim() : "";
+  return s ? s.slice(0, 40) : fallback;
 }
 
 function readStore(): { settings?: Partial<EngineSettings> } {
@@ -66,6 +103,7 @@ function readStore(): { settings?: Partial<EngineSettings> } {
 export function getSettings(): EngineSettings {
   const s = readStore().settings ?? {};
   const a = (s.auth ?? {}) as Partial<AuthSettings>;
+  const b = (s.branding ?? {}) as Partial<BrandingSettings>;
   return {
     maxConcurrency: clampInt(s.maxConcurrency, 0, 16, DEFAULTS.maxConcurrency),
     botParallel: clampInt(s.botParallel, 1, 4, DEFAULTS.botParallel),
@@ -77,6 +115,13 @@ export function getSettings(): EngineSettings {
     auth: {
       manualCookies: a.manualCookies !== false,
       signIn: a.signIn !== false,
+    },
+    branding: {
+      name: cleanName(b.name, BRANDING_DEFAULTS.name),
+      acc: cleanHex(b.acc, BRANDING_DEFAULTS.acc),
+      acc2: cleanHex(b.acc2, BRANDING_DEFAULTS.acc2),
+      bgDark: cleanHex(b.bgDark, BRANDING_DEFAULTS.bgDark),
+      bgLight: cleanHex(b.bgLight, BRANDING_DEFAULTS.bgLight),
     },
   };
 }

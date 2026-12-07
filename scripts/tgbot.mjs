@@ -52,6 +52,9 @@ const FFPROBE_BIN = process.env.FFPROBE_BIN || path.join(path.dirname(FFMPEG_BIN
 export const PART_LIMIT = (Number(process.env.TG_PART_LIMIT_MB) || 45) * 1024 * 1024; // per-part cap (Telegram allows 50MB)
 const MAX_PARTS = 40; // ≈1.8GB — beyond any realistic audio
 const QUALITIES = [320, 256, 192, 128];
+/** project name shown in every message — refreshed from /api/internal-config
+ *  (settings.branding.name, editable in /admin); default keeps the old look */
+let BRAND = "TuneLoad";
 const PAGE_SIZE = 10; // tracks per picker page
 
 const log = (msg) => {
@@ -173,6 +176,139 @@ export function findSpotifyLink(text) {
     }
   }
   return null;
+}
+
+/* ------------------------------------------------------------------ */
+/* youtube SEARCH (source-bot parity)                                  */
+/* yt2mp3-bot's "send any text → 5 results as buttons" port: yt-dlp     */
+/* flat ytsearch. Uses the engine's maintained egress path             */
+/* (data/config.json settings.proxyUrl — TunnelWatch keeps it healthy) */
+/* so search survives YouTube IP blocks exactly like downloads do.     */
+/* ------------------------------------------------------------------ */
+
+const SEARCH_BIN = process.env.YTDLP_BIN || "yt-dlp";
+const SEARCH_LIMIT = 5;
+
+function fmtSearchDur(sec) {
+  const s = Math.round(Number(sec));
+  if (!Number.isFinite(s) || s <= 0) return "";
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = s % 60;
+  return h
+    ? `${h}:${String(m).padStart(2, "0")}:${String(ss).padStart(2, "0")}`
+    : `${m}:${String(ss).padStart(2, "0")}`;
+}
+
+export function ytSearch(query, limit = SEARCH_LIMIT) {
+  return new Promise((resolve, reject) => {
+    let proxy = "";
+    try {
+      const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, "data", "config.json"), "utf8"));
+      proxy = String(cfg?.settings?.proxyUrl ?? "");
+    } catch { /* no config → direct */ }
+    const args = [
+      "--quiet", "--no-warnings", "--flat-playlist", "--dump-single-json",
+      "--force-ipv4", "--socket-timeout", "20", "--retries", "2",
+      "--js-runtimes", process.env.YTDLP_JS_RUNTIME || "node",
+      ...(proxy ? ["--proxy", proxy] : []),
+      `ytsearch${limit}:${String(query).slice(0, 200)}`,
+    ];
+    execFile(SEARCH_BIN, args, { timeout: 60_000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
+      if (err) return reject(new Error(String(err.message || "yt-dlp search failed").slice(0, 120)));
+      try {
+        const j = JSON.parse(String(stdout || "{}"));
+        const out = [];
+        for (const e of Array.isArray(j?.entries) ? j.entries : []) {
+          if (!e?.id) continue;
+          out.push({
+            videoId: e.id,
+            title: String(e.title ?? "Unknown"),
+            author: String(e.channel ?? e.uploader ?? ""),
+            duration: fmtSearchDur(e.duration),
+          });
+          if (out.length >= limit) break;
+        }
+        resolve(out);
+      } catch {
+        reject(new Error("search result parse failed"));
+      }
+    });
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* network status helpers (source-bot /ip parity)                      */
+/* egress path (TunnelWatch-managed), WARP state, exit IPs, tunnels    */
+/* ------------------------------------------------------------------ */
+
+function execNow(bin, args, timeout = 12000) {
+  return new Promise((resolve) => {
+    try {
+      execFile(bin, args, { timeout }, (err, stdout) =>
+        resolve({ err, out: String(stdout ?? "").trim() })
+      );
+    } catch (e) {
+      resolve({ err: e, out: "" });
+    }
+  });
+}
+
+/** last trycloudflare URL from a tunnel unit's journal — quick tunnels get a
+    fresh hostname on every restart, so the journal is the only source of truth */
+async function tunnelUrl(svc) {
+  const r = await execNow("journalctl", ["-u", svc, "--no-pager", "-n", "400", "-o", "cat"], 15000);
+  const all = String(r.out ?? "").match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/g) ?? [];
+  return all.length ? all[all.length - 1] : "";
+}
+
+async function ipStatusText() {
+  const lines = [];
+  let proxyUrl = "";
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, "data", "config.json"), "utf8"));
+    proxyUrl = String(cfg?.settings?.proxyUrl ?? "");
+  } catch { /* default direct */ }
+  lines.push(`🛡 Egress: ${proxyUrl || "direct"}`);
+
+  const warp = await execNow("warp-cli", ["--accept-tos", "status"]);
+  lines.push(
+    !warp.err && warp.out
+      ? `☁️ WARP: ${warp.out.split("\n").join(" · ")}`
+      : "☁️ WARP: warp-cli পাওয়া যায়নি"
+  );
+
+  const [wip, dip] = await Promise.all([
+    execNow("curl", ["-s", "--max-time", "10", "--socks5-hostname", "127.0.0.1:40000", "https://api.ipify.org"]),
+    execNow("curl", ["-s", "--max-time", "10", "https://api.ipify.org"]),
+  ]);
+  lines.push(!wip.err && wip.out ? `🌐 WARP exit IP: ${wip.out}` : "🌐 WARP exit IP: probe ফেল");
+  if (!dip.err && dip.out) lines.push(`🏠 Direct IP: ${dip.out}`);
+
+  // TunnelWatch verdict — the log tail shows the freshest probe/rotation notes
+  try {
+    const tw = await execNow("tail", ["-n", "2", "/var/log/tunnelwatch.log"]);
+    if (tw.out) lines.push(`👁 TunnelWatch (সর্বশেষ):\n${tw.out.split("\n").map((l) => `  ${l}`).join("\n")}`);
+  } catch { /* unreadable — skip */ }
+
+  const [tWeb, stWeb, stTW] = await Promise.all([
+    tunnelUrl("tunnel-http"),
+    execNow("systemctl", ["is-active", "tunnel-http"]),
+    execNow("systemctl", ["is-active", "tunnelwatch"]),
+  ]);
+  const dot = (r) => (r.out === "active" ? "✅ active" : `❌ ${r.out || "?"}`);
+  if (tWeb) lines.push(`🔗 ${BRAND} web: ${tWeb}`);
+  lines.push(`🚇 Tunnels: ${BRAND} ${dot(stWeb)} · TunnelWatch ${dot(stTW)}`);
+  return lines.join("\n");
+}
+
+/** human-friendly error lines (source-bot parity: live streams get an
+    explicit refusal instead of a raw yt-dlp dump) */
+function friendlyError(msg) {
+  const s = String(msg ?? "");
+  if (/live event|is_live|live stream|live now|\blive\b.*premiere/i.test(s))
+    return "🛑 লাইভ স্ট্রিম ডাউনলোড করা যায় না / live streams are not supported";
+  return s;
 }
 
 /* ------------------------------------------------------------------ */
@@ -320,7 +456,7 @@ export function realDeps(token) {
         fd.append("audio", new Blob([buf], { type: "audio/mpeg" }), meta.filename);
         if (meta.title) fd.append("title", String(meta.title).slice(0, 64));
         if (meta.author) fd.append("performer", String(meta.author).slice(0, 64));
-        const caption = `${meta.title}${meta.part ? ` · ${meta.part}` : ""} · ${meta.bitrate}kbps · TuneLoad`;
+        const caption = `${meta.title}${meta.part ? ` · ${meta.part}` : ""} · ${meta.bitrate}kbps · ${BRAND}`;
         fd.append("caption", caption.slice(0, 900));
         return tgFetch("sendAudio", { chat_id: String(chatId) }, fd);
       });
@@ -468,16 +604,13 @@ const PROGRESS_POLL_MS = 1300; // live progress edit cadence
 const EDIT_MIN_MS = 1300;      // Telegram edit rate-limit safety
 
 const HELP = [
-  "Send any YouTube OR Spotify link — everything else is buttons:",
-  "• Spotify → track / album / playlist (songs are matched on YouTube and downloaded through the same engine)",
-  "• quality → tap 320 / 256 / 192 / 128",
-  "• playlist tracks → tap numbers to select, then Download",
-  "• download mode → 🤖 Auto (ask per link) or ✋ Manual (link = instant download)",
-  "• live progress while downloading, Cancel anytime",
-  "• sending another link while busy → it's queued automatically",
+  "YouTube / Spotify লিংক পাঠান — বাকিটা বাটনে।",
+  "• গানের নাম লিখলেও সার্চ হবে",
+  "• প্লেলিস্ট → ট্র্যাক বাছুন, তারপর ⬇ Download",
+  "• ডাউনলোড চলাকালীন লাইভ % দেখা যায়, ✖ Cancel আছে",
+  "• ব্যস্ত থাকলে নতুন লিংক কিউতে ঢুকবে",
   "",
-  "Handy commands: /mode (auto/manual) · /quality · /cancel (queue panel) · /status · /help",
-  "Big tracks (>50MB) arrive as ≤50MB parts — unlimited total size.",
+  "কমান্ড: /mode · /quality · /jobs · /status · /cancel · /ip · /search <নাম> · /help",
 ].join("\n");
 
 function bar(pct) {
@@ -501,25 +634,32 @@ const modeBtn = (sess) =>
 const modeText = (sess) =>
   sess.mode === "manual"
     ? [
-        "✋ MANUAL download mode is ON.",
-        "",
-        `Every YouTube link you send starts downloading INSTANTLY at ${sess.quality}kbps —`,
-        "• video → downloads right away, no quality question",
-        "• playlist → ALL tracks queue up automatically",
-        "",
-        "Set the quality with /quality (or tap below). No confirmations anymore.",
+        "✋ Manual mode চালু —",
+        `প্রতিটা লিংক ${sess.quality}kbps-এ সাথে সাথে ডাউনলোড হবে।`,
+        "কোয়ালিটি বদলাতে /quality।",
       ].join("\n")
     : [
-        "🤖 AUTO download mode is ON (default).",
-        "",
-        "Every link asks you first: video → pick quality; playlist → pick tracks.",
-        "Tap the button below to switch to MANUAL (link = instant download).",
+        "🤖 Auto mode চালু —",
+        "ভিডিও → কোয়ালিটি বাছবেন, প্লেলিস্ট → ট্র্যাক বাছবেন।",
+        "নিচের বাটনে tap করলে Manual (সাথে সাথে ডাউনলোড)।",
       ].join("\n");
 
 export function createBot(deps) {
   /** chatId → session */
   const sessions = new Map();
   const chatStore = loadChatState();
+
+  // keep BRAND in sync with /admin → Branding (cheap read, every 30s)
+  const refreshBrand = async () => {
+    try {
+      const c = await deps.api("/api/internal-config");
+      const n = c?.data?.branding?.name;
+      if (n && typeof n === "string" && n.trim()) BRAND = n.trim();
+    } catch { /* keep last known good name */ }
+  };
+  void refreshBrand();
+  const brandTimer = setInterval(refreshBrand, 30_000);
+  if (brandTimer.unref) brandTimer.unref();
   const getSession = (chatId) => {
     if (!sessions.has(chatId)) {
       const stored = chatStore[String(chatId)] ?? {};
@@ -535,6 +675,8 @@ export function createBot(deps) {
         actives: new Map(),  // jobKey → { track, quality } (parallel downloads)
         runActive: false,    // a queue run is draining (guards pump re-entry)
         lastFailed: [],      // [{ track, quality }] for the Retry button
+        searchResults: null,       // { query, results: [{videoId,title,author,duration}] } — type-to-search
+        pendingPlaylistLink: null, // watch?v=…&list=… URL awaiting the “video only / full playlist” tap
         cancelRequested: false,
         cancelWasUser: false,
         editAt: 0,           // last live-edit timestamp
@@ -580,6 +722,30 @@ export function createBot(deps) {
     [modeBtn(sess)],
     [B("✖ Cancel", "cx")],
   ];
+
+  /* search results (source-bot parity): the list itself is the keyboard */
+  const searchRows = (sess) => {
+    const sr = sess.searchResults;
+    const rows = (sr?.results ?? []).map((r, i) => [
+      B(`🎵 ${String(r.title).slice(0, 42)}${r.duration ? ` · ${r.duration}` : ""}`, `s:${i}`),
+    ]);
+    rows.push([B("✖ Cancel", "cx")]);
+    return rows;
+  };
+
+  const searchText = (sess) => {
+    const sr = sess.searchResults;
+    return [
+      `🔍 "${sr.query}" — ${sr.results.length}টা রেজাল্ট:`,
+      "",
+      ...sr.results.map(
+        (r, i) =>
+          `${i + 1}. ${String(r.title).slice(0, 60)}${r.duration ? ` · ${r.duration}` : ""}${r.author ? `\n   👤 ${r.author}` : ""}`
+      ),
+      "",
+      "Auto mode → quality picker আসবে · Manual mode → সাথে সাথে ডাউনলোড",
+    ].join("\n");
+  };
 
   const pickerRows = (sess) => {
     const p = sess.picker;
@@ -843,7 +1009,7 @@ export function createBot(deps) {
                 continue;
               }
             }
-            failed.push({ track: job.track, quality: job.quality, error: res });
+            failed.push({ track: job.track, quality: job.quality, error: friendlyError(res) });
           } else {
             const L = live.get(key);
             if (L) L.sending = true;
@@ -870,7 +1036,7 @@ export function createBot(deps) {
               }
               await ensureStatusMsg();
             } else {
-              failed.push({ track: job.track, quality: job.quality, error: String(sentOk).slice(0, 160) });
+              failed.push({ track: job.track, quality: job.quality, error: friendlyError(String(sentOk).slice(0, 160)) });
             }
           }
         } finally {
@@ -1101,7 +1267,7 @@ export function createBot(deps) {
       const q = sess.quality;
       if (d.type === "video") {
         const t = d.track;
-        const busy = !!(sess.active || sess.queue.length);
+        const busy = !!(sess.actives.size || sess.queue.length); // actives is a Map — the old `sess.active` never existed, so "queued" wording never showed
         enqueue(sess, [{ track: t, quality: q }]);
         await send(
           chatId,
@@ -1128,16 +1294,17 @@ export function createBot(deps) {
 
     if (d.type === "video") {
       const t = d.track;
-      const busy = !!(sess.active || sess.queue.length);
+      const busy = !!(sess.actives.size || sess.queue.length); // actives is a Map (was: nonexistent sess.active)
       sess.pendingVideo = { track: t };
       const note = busy
         ? "\n\n(downloads are running — this one joins the queue)"
         : "";
-      await send(
-        chatId,
-        `${spTag ? `${spTag}\n` : ""}🎵 ${t.title}\n👤 ${t.author}${t.duration ? `\n⏱ ${t.duration}` : ""}${note}\n\nTap a quality to download:`,
-        { reply_markup: kb(qualityRows(sess)) }
-      );
+      const vtext = `${spTag ? `${spTag}\n` : ""}🎵 ${t.title}\n👤 ${t.author}${t.duration ? `\n⏱ ${t.duration}` : ""}${note}\n\nTap a quality to download:`;
+      const vkb = { reply_markup: kb(qualityRows(sess)) };
+      // the watch+list “video only” tap passes its own message id → EDIT it into
+      // the picker instead of stacking another message on top of the choice
+      if (placeholderId) await editMsg(chatId, placeholderId, vtext, vkb);
+      else await send(chatId, vtext, vkb);
       return;
     }
 
@@ -1219,8 +1386,76 @@ export function createBot(deps) {
     if (data === "cx") {
       sess.picker = null;
       sess.pendingVideo = null;
+      sess.searchResults = null;
+      sess.pendingPlaylistLink = null;
       await answerCb(cbId);
       await editMsg(chatId, messageId, "✖ Cancelled. Send a new link anytime.", kb([]));
+      return;
+    }
+
+    // search result tap (source-bot parity: search → tap → download flow)
+    if (data.startsWith("s:")) {
+      const r = sess.searchResults?.results?.[Number(data.slice(2))];
+      if (!r) {
+        await answerCb(cbId);
+        await editMsg(chatId, messageId, "⌛ এই সার্চ শেষ হয়ে গেছে — আবার গানের নাম লিখো।");
+        return;
+      }
+      await answerCb(cbId);
+      const track = { videoId: r.videoId, title: r.title, author: r.author, duration: r.duration };
+      if (sess.mode === "manual") {
+        const busy = sess.actives.size > 0 || sess.queue.length > 0;
+        enqueue(sess, [{ track, quality: sess.quality }]);
+        await editMsg(
+          chatId,
+          messageId,
+          `✋ Manual mode · ${sess.quality}kbps — download ${busy ? "queued" : "started"}:\n🎵 ${track.title}\n👤 ${track.author}`
+        );
+        pump(chatId);
+      } else {
+        sess.pendingVideo = { track };
+        await editMsg(
+          chatId,
+          messageId,
+          `🎵 ${track.title}\n👤 ${track.author}${track.duration ? `\n⏱ ${track.duration}` : ""}\n\nTap a quality to download:`,
+          { reply_markup: kb(qualityRows(sess)) }
+        );
+      }
+      return;
+    }
+
+    // watch?v=…&list=… → “🎬 video only” tap (source-bot parity)
+    if (data.startsWith("only:")) {
+      const vid = data.slice(5);
+      await answerCb(cbId);
+      if (!/^[a-zA-Z0-9_-]{11}$/.test(vid)) {
+        await editMsg(chatId, messageId, "⌛ Expired — send the link again.");
+        return;
+      }
+      try {
+        // handleLink’s video branch edits THIS message into the quality picker
+        await handleLink(chatId, `https://www.youtube.com/watch?v=${vid}`, messageId);
+      } catch (e) {
+        await editMsg(chatId, messageId, `⚠️ ${String(e.message).slice(0, 300)}`);
+      }
+      return;
+    }
+
+    // watch?v=…&list=… → “📋 full playlist” tap (source-bot parity)
+    if (data === "plist") {
+      const link = sess.pendingPlaylistLink;
+      sess.pendingPlaylistLink = null;
+      await answerCb(cbId);
+      if (!link) {
+        await editMsg(chatId, messageId, "⌛ Expired — send the playlist link again.");
+        return;
+      }
+      await editMsg(chatId, messageId, "⏳ Reading the playlist — fetching the full track list…");
+      try {
+        await handleLink(chatId, link, messageId);
+      } catch (e) {
+        await editMsg(chatId, messageId, `⚠️ ${String(e.message).slice(0, 300)}`);
+      }
       return;
     }
 
@@ -1334,6 +1569,27 @@ export function createBot(deps) {
     await answerCb(cbId);
   }
 
+  /* ---------------- YouTube search flow (source-bot parity) ---------------- */
+
+  async function doSearch(chatId, query) {
+    const sess = getSession(chatId);
+    const waitMsg = await send(chatId, `🔍 খোঁজা হচ্ছে: "${String(query).slice(0, 80)}" … (searching YouTube)`);
+    if (!waitMsg?.message_id) return;
+    let results;
+    try {
+      results = await ytSearch(query, SEARCH_LIMIT);
+    } catch (e) {
+      await editMsg(chatId, waitMsg.message_id, `❌ সার্চ ব্যর্থ (search failed): ${String(e.message).slice(0, 180)}`);
+      return;
+    }
+    if (!results.length) {
+      await editMsg(chatId, waitMsg.message_id, `😔 কিছু পাওয়া যায়নি — বানান বদলে দেখো ("${String(query).slice(0, 60)}")`);
+      return;
+    }
+    sess.searchResults = { query: String(query), results };
+    await editMsg(chatId, waitMsg.message_id, searchText(sess), { reply_markup: kb(searchRows(sess)) });
+  }
+
   /* ---------------- text / commands ---------------- */
 
   async function handleText(chatId, rawText) {
@@ -1341,7 +1597,7 @@ export function createBot(deps) {
     const sess = getSession(chatId);
 
     if (/^\/start/.test(text)) {
-      return send(chatId, `👋 TuneLoad bot — buttons only, zero typing.\n\n${HELP}`, {
+      return send(chatId, `👋 ${BRAND} bot — লিংক পাঠান, বাকিটা বাটনে।\n\n${HELP}`, {
         reply_markup: kb([[modeBtn(sess)]]),
       });
     }
@@ -1391,9 +1647,76 @@ export function createBot(deps) {
       });
     }
 
+    if (/^\/search/.test(text)) {
+      const q = text.replace(/^\/search(@\w+)?\s*/i, "").trim();
+      if (!q) {
+        return send(chatId, "🔍 ব্যবহার: /search <গানের নাম> — অথবা সরাসরি নাম লিখে পাঠাও।");
+      }
+      try {
+        await doSearch(chatId, q);
+      } catch (e) {
+        await send(chatId, `⚠️ ${String(e.message).slice(0, 300)}`);
+      }
+      return;
+    }
+
+    // /ip — source-bot parity: egress path, WARP, exit IPs, tunnel URLs/state
+    if (/^\/ip/.test(text)) {
+      const wait = await send(chatId, "🛡 নেটওয়ার্ক স্ট্যাটাস আনা হচ্ছে… (checking egress paths & tunnels)");
+      const body = await ipStatusText();
+      if (wait?.message_id) await editMsg(chatId, wait.message_id, body);
+      else await send(chatId, body);
+      return;
+    }
+
+    // /jobs — source-bot parity: running + queued jobs for this chat
+    if (/^\/jobs/.test(text)) {
+      const lines = [];
+      [...sess.actives.values()].forEach((a) =>
+        lines.push(`▶ এখন চলছে: ${a.track.title.slice(0, 55)} · ${a.quality}kbps`)
+      );
+      sess.queue.forEach((j, i) =>
+        lines.push(`${i + 1}. ⏳ ${j.track.title.slice(0, 55)} · ${j.quality}kbps`)
+      );
+      let engineLine = "Engine: unreachable";
+      try {
+        const r = await deps.api("/api/status");
+        const q = r?.data?.queue ?? {};
+        engineLine = `Engine: ${q.running ?? 0} running · ${q.waiting ?? 0} waiting · max ${q.max ?? "?"}`;
+      } catch { /* keep default */ }
+      const failedLine = sess.lastFailed.length
+        ? `\n⚠️ আগে ${sess.lastFailed.length}টা ফেল হয়েছে — ⚠️ মেসেজের [🔁 Retry] বাটনে tap করে আবার চালাও।`
+        : "";
+      const resumeNote = sess.queue.length
+        ? "\n💾 কাগুলো সার্ভার রিস্টার্টেও বেঁচে থাকে — অটো resume হবে।"
+        : "";
+      const head = sess.actives.size || sess.queue.length
+        ? `📋 তোমার কাজ — ▶ ${sess.actives.size} চলছে · ⏳ ${sess.queue.length} অপেক্ষমাণ\n`
+        : "📭 এই চ্যাটে চলন্ত বা অপেক্ষমাণ কোনো কাজ নেই।\n";
+      return send(chatId, [head + engineLine, lines.join("\n"), failedLine, resumeNote].filter(Boolean).join("\n"));
+    }
+
     const link = findYouTubeLink(text);
     if (link) {
       try {
+        // watch?v=…&list=… carries BOTH a video and a playlist — ask which one
+        // (source-bot parity: “🎬 শুধু এই ভিডিও / 📋 পুরো প্লেলিস্ট”) instead of
+        // silently going playlist-first
+        const parsed = parseYouTubeUrl(link);
+        if (parsed.videoId && parsed.playlistId) {
+          sess.pendingPlaylistLink = link;
+          await send(
+            chatId,
+            "এই লিংকে ভিডিও + প্লেলিস্ট দুটোই আছে — কোনটা?",
+            {
+              reply_markup: kb([
+                [B("🎬 শুধু ভিডিও", `only:${parsed.videoId}`)],
+                [B("📋 পুরো প্লেলিস্ট", "plist")],
+              ]),
+            }
+          );
+          return;
+        }
         // playlists can take a while to analyze (full track list) — give the
         // user instant feedback and turn the placeholder into the picker
         const isPlaylist = /[?&]list=|\/playlist\?/.test(link);
@@ -1424,6 +1747,22 @@ export function createBot(deps) {
         await handleLink(chatId, spLink, placeholder?.message_id ?? null, "spotify");
       } catch (e) {
         await send(chatId, `⚠️ ${String(e.message).slice(0, 300)}`);
+      }
+      return;
+    }
+
+    // unknown /command — do NOT feed it into search
+    if (/^\/[a-z]/i.test(text) && text.length < 40) {
+      return send(chatId, "🤔 অজানা কমান্ড — /help দেখো, অথবা সরাসরি গানের নাম লিখে সার্চ করো।");
+    }
+
+    // plain text (no link anywhere) → YouTube search, exactly like the source
+    // bot: "send any text, get 5 results as buttons"
+    if (text.length >= 2) {
+      try {
+        await doSearch(chatId, text);
+      } catch (e) {
+        await send(chatId, `❌ সার্চ ব্যর্থ: ${String(e.message).slice(0, 180)}`);
       }
       return;
     }

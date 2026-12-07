@@ -1,36 +1,70 @@
 # TuneLoder — Cleanup Log
 
-## 2026-12-01 — মরা YouTube match self-heal + match reliability
+## 2026-12-07 — অডিট, বাগ ফিক্স, branding + colour grading feature, টেক্সট ক্লিনআপ (v0.3.2)
 
-**সমস্যা**: Spotify গান প্রতিটা একটা YouTube upload-এ match হয়ে ১৪ দিন ক্যাশে থাকে
-(`data/spotify-matches.json`)। Upload টা মরে গেলে (private/removed/age-restricted)
-বট ও ওয়েবসাইট **চিরকাল সেই একই মরা videoId**-তে ঠোক্কাম খায় — "Retry" বাটনও
-একই dead ID সার্ভ করে, তাই playlist-এর গানগুলো আর কখনো নামে না আর ব্যবহারকারীর
-কাছে অনুভূতি হয় "playlist দিলে ১-২টা track নামলো"। আজকের লগে প্রমাণ: Pal Pal
-(RLsYNh7GN-k) + Jhol (-WE_iBqLmMI) দুবার retry → একই ব্যর্থতা, অথচ একই মুহূর্তে
-fresh `ytsearch1:` আলাদা জীবন্ত upload দেয়। দ্বিতীয় গর্ত: ভারী সময়ে কিছু
-ytsearch সাময়িক ব্যর্থ হলে সেই গানগুলো সাইলেন্টলি বাদ পড়ে — ৫০ গানের
-playlist "২ matched" দেখায়।
+**ফিক্স (বাগ)**:
+- tgbot.mjs: `sess.active` (বিদ্যমান নয়) → `sess.actives.size` — busy-অবস্থায় "queued"
+  বার্তা এখন আসলেই দেখাবে।
+- admin panel: runGapMs-এ 0 লিখলে 900 হয়ে যাওয়া বাগ → 0 থাকে 0 (খালি/NaN → 900)।
+- index.tsx: folderPickerAvailable hydration-safe (state + useEffect)।
+- cookieparse ডেড টার্নারি বাদ, download route কমেন্ট সংশোধন।
 
-**করা হলো**:
-- `spotify.ts`: নতুন `forgetMatch(query)` — মরা match ক্যাশ থেকে মুছে দেয়।
-- **নতুন route `/api/spotify-rematch`** `{title, author, exclude}` — শুধু সেই
-  চেক করে যে dead videoId টা আসলেই ক্যাশে match করা ছিল (সাধারণ YouTube
-  লিংকের track = zero-cost অস্বীকার, কারণ তার "বিকল্প upload" ধারণাই নেই),
-  তারপর ক্যাশ ভেঙে **এখনই** নতুন match খোঁজে, নতুন videoId ক্যাশ করে ফেরত দেয়।
-- **বট self-heal** (`scripts/tgbot.mjs`): download failure-এর error যদি
-  private/removed/age-restricted-শ্রেণির হয় এবং track এখনো re-match না হয়ে
-  থাকলে → rematch API → নতুন ভিন্ন videoId পেলে job একবার re-queue (লুপ-নিয়ন্ত্রণ:
-  প্রতি track সর্বোচ্চ ১ বার, `__rematched` ফ্ল্যাগ)। নতুন ID-ও মরা হলে সাধারণ
-  failure — কোনো অসীম retry নেই।
-- **spotify-info retry pass**: প্রথম পাসে match-মিস হওয়া গানগুলোর একটা দ্বিতীয়
-  পাস চলে (একই pool) — সাময়িক নেটওয়ার্ক-ব্যর্থতা আর playlist ছোট করে না। মিস
-  আগের মতোই ক্যাশ হয় না।
+**Branding feature (/admin → Branding)**:
+- Project name বদলালে website (header/footer/title) + Telegram bot-এর প্রতিটি
+  মেসেজে নতুন নাম দেখায় (bot ৩০ সেকেন্ড পরপর internal-config থেকে নাম নেয়)।
+- Custom colour grading: Accent 1/2 + Dark/Light page background — ৪টি colour
+  picker + ৬টি preset (Rose/Blue/Green/Purple/Orange/Teal) + Reset। মান hex
+  validate করা হয় (settings.branding), সাইট ও বট পরের লোড থেকেই নতুন রঙ দেখায়।
+- ডিফল্ট = পুরনো TuneLoad look (rose gradient + zinc bg)।
 
-**পরীক্ষা**: নিয়ন্ত্রিত E2E — ক্যাশে log-প্রমাণিত মরা ID বসিয়ে rematch কল →
-`{"healed":true, videoId: <জীবন্ত নতুন>}` + dead ID ক্যাশ থেকে মুছে গেছে ✓;
-গেট টেস্ট (ক্যাশে-নেই track → zero-cost "not a cached match") ✓; Today's Top
-Hits (৫০ গান) → 50/50 matched ✓; বিল্ড কম্পাইল ✓, বট reconnect ✓।
+**টেক্সট/UI ক্লিনআপ**:
+- ওয়েবসাইট: hero এক লাইনে, "One engine" ও "Use it from anywhere" মার্কেটিং সেকশন
+  বাদ, iPhone Shortcut recipe বাদ, FAQ ৮→৪ শর্ট প্রশ্ন, CTA ছোট।
+- Admin panel: প্রতিটি সেটিং-এর বড় বাংলা ব্যাখ্যা এক-দুই লাইনে।
+- Telegram bot: /start ও /help সংক্ষিপ্ত, mode বার্তা ছোট, প্রশ্ন/রিপ্লাই এক লাইনে —
+  কোনো তথ্য/ফিচার বাদ যায়নি।
+
+**vidpeek সরানো**: bot-এর /ip আর vidpeek tunnel দেখায় না — TuneLoad-এর নিজের
+tunnel + TunnelWatch + WARP only। vidpeek নিজের প্রজেক্ট হিসেবে অক্ষত।
+
+**Playlist slow তদন্ত**: বাস্তব মাপা সংখ্যা — একক ট্র্যাক ~১৪.৫ সে (10MB@320), ৩টি
+একসাথে = ৮৫ সে (প্রতি ট্র্যাক ~২৮ সে): একই WARP pipe-এ parallel yt-dlp চলায়
+throughput আরও খারাপ হয়। botParallel 4 → 2 এবং engine concurrency 2-ই সঠিক
+(সেভ করা আছে) — এতে playlist-এর মোট সময় কমে।
+
+**ক্লিনআপ**: scripts/*.bak, src/pages/index.tsx.bak-*, data/config.json.bak-prewarp বাদ।
+
+
+## 2026-12-07 — Full audit + VidPeek colour grading port (v0.3.1)
+
+**পুরো সোর্স অডিট**: সব API route, lib/ytd/*, tgbot.mjs, UI pages — প্রতিটি ফাইল পড়ে
+ফাংশনাল টেস্ট হয়েছে (লাইভ API suite ৪১/৪১ ✓, বট mock suite ৫০/৫০ ✓, multi-user
+concurrency, tunnels, WARP egress, real-bot লাইভ ট্রাফিক — সব পাস)।
+
+**ফিক্স (বাগ)**:
+- `tgbot.mjs` handleLink: `sess.active` (বিদ্যমান নয়) → `sess.actives.size` — এখন
+  ব্যস্ত অবস্থায় "queued" কথাটা আসলেই দেখাবে (আগে queue খালি থাকলে সবসময় "started")।
+- admin panel: runGapMs input-এ `0` লিখলে `Number(0)||900` প্রত্যাশাবিরুদ্ধে 900 হয়ে
+  যেত — এখন 0 আসলেই 0 সেভ হয় (খালি/NaN → 900 fallback)।
+- index.tsx: `folderPickerAvailable` render-time `typeof window` চেক SSR/CSR-এ
+  ভিন্ন ছিল → state+effect করে hydration-safe।
+- download route কমেন্ট ফিক্স (cache TTL 180 min) + cookieparse ডেড টার্নারি বাদ।
+
+**VidPeek colour grading → TuneLoad** (হুবহু VidPeek প্যালেট):
+- dark: bg #0f1115 · card #16181f/#1b1e27 · line #2a2e3a · tx #eef0f4 · mut #9aa1af
+  light: bg #f5f6f8 · card #fff · line #e2e5ea · tx #181b21 · mut #5f6673
+- এক অ্যাকসেন্ট পরিবার: 135° রোজ গ্রেডিয়েন্ট (dark #fb7185→#f43f5e, light
+  #e11d48→#be123c) — `.vp-grad` ইউটিলিটি; সব primary বাটন/active chip/logo টাইল।
+- **faster & smoother**: ৩টা বড় blur-গ্লো লেয়ার বাদ (স্ক্রলে প্রতি-ফ্রেম compositing
+  ট্যাক্স) → এক সস্তা static CSS radial layer; Google Fonts (Geist) বাদ → VidPeek-র
+  system font stack (Noto Sans Bengali সহ) = একটা render-blocking cross-origin
+  রিকোয়েস্ট কম; html scroll-smooth; থিম টগলে 180ms fade (theme-anim); hover
+  brightness-only; scrollbar অ্যাকসেন্ট-রোজ; manifest/theme-color #0f1115।
+- ফাংশনাল কোডে কোনো হাত নেই — সব ফিচার আগের মতোই (বাদ পড়া ফিচার নেই)।
+
+**ক্লিনআপ**: `scripts/tgbot.mjs.bak-*`, `src/pages/index.tsx.bak-20261126`,
+`data/config.json.bak-prewarp` মুছে ফেলা হয়েছে।
+
 
 ## 2026-11-25 — YouTube datacenter-IP flag crisis + proxy escape hatch
 

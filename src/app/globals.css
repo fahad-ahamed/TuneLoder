@@ -155,3 +155,71 @@ html.theme-anim body * {
 .tune-scroll::-webkit-scrollbar-thumb:hover {
   background: oklch(0.5 0.18 15);
 }
+
+/* ---- Admin custom colour grading (/admin → Theme) ----
+   Defaults reproduce the original rose/zinc look exactly; the admin can change
+   every value live (settings.branding, hex-validated). Pages reference these
+   vars through the .brand-* / .page-* utilities below, so a change lands
+   site-wide on next load. Dark vs light page background is theme-aware. */
+:root {
+  --brand-acc: #f43f5e;
+  --brand-acc2: #e11d48;
+  --brand-bg-light: #fafafa; /* admin: light-mode page background */
+  --brand-bg-dark: #09090b; /* admin: dark-mode page background */
+  --brand-bg: var(--brand-bg-light);
+}
+.dark {
+  --brand-bg: var(--brand-bg-dark);
+}
+.page-bg {
+  background-color: var(--brand-bg);
+}
+.page-glass {
+  background-color: color-mix(in srgb, var(--brand-bg) 80%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+.brand-grad {
+  background-image: linear-gradient(90deg, var(--brand-acc), var(--brand-acc2));
+  color: #fff;
+}
+.brand-grad:hover {
+  filter: brightness(1.1);
+}
+.brand-grad-text {
+  background-image: linear-gradient(90deg, var(--brand-acc), var(--brand-acc2));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.brand-bg {
+  background-color: var(--brand-acc);
+  color: #fff;
+}
+.brand-bg:hover {
+  filter: brightness(1.1);
+}
+.brand-text {
+  color: var(--brand-acc);
+}
+.brand-tint {
+  background-color: color-mix(in srgb, var(--brand-acc) 15%, transparent);
+}
+.brand-tint-weak {
+  background-color: color-mix(in srgb, var(--brand-acc) 10%, transparent);
+}
+.brand-shadow {
+  box-shadow: 0 10px 25px -8px color-mix(in srgb, var(--brand-acc) 45%, transparent);
+}
+.brand-badge {
+  border-color: color-mix(in srgb, var(--brand-acc) 30%, transparent);
+  background-color: color-mix(in srgb, var(--brand-acc) 8%, transparent);
+}
+.brand-focus:focus-visible {
+  border-color: color-mix(in srgb, var(--brand-acc) 60%, transparent) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand-acc) 25%, transparent) !important;
+  outline: none;
+}
+::selection {
+  background: color-mix(in srgb, var(--brand-acc) 30%, transparent);
+}

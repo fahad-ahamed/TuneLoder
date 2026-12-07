@@ -25,6 +25,3 @@ tsconfig.tsbuildinfo
 Thumbs.db
 *.tar.gz
 *.zip
-
-# server-side backup droppings
-*.bak-*
