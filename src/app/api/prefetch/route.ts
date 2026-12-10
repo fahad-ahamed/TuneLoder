@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { resolveAudio, prefetchStatus, inFlightCount } from "@/lib/ytd/providers";
+import { prefetchStatusKey, resolveMedia, inFlightCount, VIDEO_HEIGHTS, type MediaSpec, type VideoContainer } from "@/lib/ytd/providers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -36,7 +36,7 @@ function ipCount(ip: string, delta: number): number {
  * "Download" — the click then completes in ~1s instead of ~20s.
  */
 export async function POST(req: NextRequest) {
-  let body: { videoId?: string; bitrate?: number };
+  let body: { videoId?: string; bitrate?: number; mode?: string; height?: number; container?: string };
   try {
     body = await req.json();
   } catch {
@@ -47,8 +47,13 @@ export async function POST(req: NextRequest) {
     return Response.json({ error: "Missing or invalid videoId" }, { status: 400 });
   }
   const bitrate = ALLOWED_BITRATES.includes(Number(body.bitrate)) ? Number(body.bitrate) : 320;
+  // video prefetch: same cache warmer, video spec (height + merge container)
+  const isVideo = body.mode === "video";
+  const height = (VIDEO_HEIGHTS as readonly number[]).includes(Number(body.height)) ? Number(body.height) : 720;
+  const container: VideoContainer = body.container === "webm" ? "webm" : "mp4";
+  const spec: MediaSpec = isVideo ? { kind: "video", height, container } : { kind: "audio", bitrate };
 
-  const st = prefetchStatus(videoId, bitrate);
+  const st = prefetchStatusKey(videoId, spec);
   if (st === "cached") return Response.json({ status: "cached" });
   if (st === "running") return Response.json({ status: "running" });
 
@@ -63,7 +68,7 @@ export async function POST(req: NextRequest) {
   }
 
   ipCount(ip, 1);
-  void resolveAudio(videoId, bitrate)
+  void resolveMedia(videoId, spec)
     .catch(() => {})
     .finally(() => ipCount(ip, -1));
   return Response.json({ status: "started" });

@@ -195,6 +195,56 @@ const FFPROBE_BIN = process.env.FFPROBE_BIN || path.join(path.dirname(FFMPEG_BIN
 export const PART_LIMIT = (Number(process.env.TG_PART_LIMIT_MB) || 45) * 1024 * 1024; // per-part cap (Telegram allows 50MB)
 const MAX_PARTS = 40; // ≈1.8GB — beyond any realistic audio
 const QUALITIES = [320, 256, 192, 128];
+/** video ladder — but the REAL heights a video offers come from /api/formats;
+ *  this is only the validation set (the engine falls back DOWN the ladder ≤H) */
+const VIDEO_HEIGHTS = [144, 240, 360, 480, 720, 1080, 1440, 2160];
+
+/* ------------------------------------------------------------------ */
+/* dynamic video formats (shared engine endpoint /api/formats)          */
+/* the bot and the website always offer the SAME real qualities          */
+/* ------------------------------------------------------------------ */
+
+const FMT_TTL_MS = 10 * 60_000;
+const fmtCache = new Map(); // videoId → { at, data }
+async function getFormats(deps, videoId, force = false) {
+  const hit = fmtCache.get(videoId);
+  if (!force && hit && Date.now() - hit.at < FMT_TTL_MS) return hit.data;
+  try {
+    const r = await deps.api("/api/formats", { videoId });
+    if (r?.ok && r.data?.ok && r.data?.videoId === videoId) {
+      fmtCache.set(videoId, { at: Date.now(), data: r.data });
+      if (fmtCache.size > 120) {
+        const oldest = fmtCache.keys().next().value;
+        if (oldest) fmtCache.delete(oldest);
+      }
+      return r.data;
+    }
+  } catch { /* fall through to the stale copy */ }
+  return hit?.data ?? null;
+}
+
+/* ------------------------------------------------------------------ */
+/* job shape: audio {track, quality} · video {track, height, container} */
+/* ------------------------------------------------------------------ */
+
+const isVideoJob = (j) => j?.height != null;
+const jobKeyOf = (j) =>
+  isVideoJob(j)
+    ? `${j.track.videoId}:v${j.height}${j.container === "webm" ? "w" : ""}`
+    : `${j.track.videoId}:${j.quality}`;
+const jobLabel = (j) => (isVideoJob(j) ? `${j.height}p ${j.container === "webm" ? "webm" : "mp4"}` : `${j.quality}kbps`);
+/** body for /api/cancel — must match the key the job runs under */
+const cancelBody = (j) =>
+  isVideoJob(j)
+    ? { videoId: j.track.videoId, mode: "video", height: j.height, container: j.container ?? "mp4" }
+    : { videoId: j.track.videoId, bitrate: j.quality };
+/** build a job from the chat's saved media choice */
+const jobFromMedia = (sess, track) =>
+  sess.media === "video"
+    ? { track, height: sess.vheight, container: sess.vcontainer }
+    : { track, quality: sess.quality };
+const mediaLabel = (sess) =>
+  sess.media === "video" ? `🎬 ${sess.vheight}p ${sess.vcontainer}` : `🎵 ${sess.quality}kbps`;
 /** project name shown in every message — refreshed from /api/internal-config
  *  (settings.branding.name, editable in /admin); default keeps the old look */
 let BRAND = "TuneLoad";
@@ -242,9 +292,13 @@ function persistQueue(chatId, sess) {
     t: j.track.title,
     a: j.track.author,
     d: j.track.duration ?? null,
-    q: j.quality,
+    // audio jobs carry q (bitrate); video jobs carry h + c (height/container)
+    ...(isVideoJob(j) ? { h: j.height, c: j.container ?? "mp4" } : { q: j.quality }),
   });
   saveChatState(chatId, {
+    media: sess.media,
+    vheight: sess.vheight,
+    vcontainer: sess.vcontainer,
     active: [...sess.actives.values()].slice(0, 8).map(row),
     queue: (sess.queue ?? []).slice(0, 200).map(row),
   });
@@ -255,8 +309,12 @@ function reviveQueue(rows) {
   if (!Array.isArray(rows)) return [];
   const out = [];
   for (const r of rows) {
-    if (r && typeof r.v === "string" && /^[a-zA-Z0-9_-]{11}$/.test(r.v) && QUALITIES.includes(r.q)) {
-      out.push({ track: { videoId: r.v, title: String(r.t ?? r.v), author: String(r.a ?? ""), duration: r.d ?? null }, quality: r.q });
+    if (!r || typeof r.v !== "string" || !/^[a-zA-Z0-9_-]{11}$/.test(r.v)) continue;
+    const track = { videoId: r.v, title: String(r.t ?? r.v), author: String(r.a ?? ""), duration: r.d ?? null };
+    if (r.h != null && VIDEO_HEIGHTS.includes(r.h)) {
+      out.push({ track, height: r.h, container: r.c === "webm" ? "webm" : "mp4" });
+    } else if (QUALITIES.includes(r.q)) {
+      out.push({ track, quality: r.q });
     }
   }
   return out;
@@ -474,23 +532,25 @@ export function probeDuration(file) {
 }
 
 /**
- * Split an MP3 into parts of ≤PART_LIMIT bytes using ffmpeg stream-copy
+ * Split a media file into parts of ≤PART_LIMIT bytes using ffmpeg stream-copy
  * segmenting (frame-accurate, no re-encode → fast even for 1GB files).
+ * outExt: "mp3" (audio parts) | the container ext for video parts (mp4/webm —
+ * each part keeps its own header, so every part is independently playable).
  * Returns { dir, parts } — caller must delete dir when done.
  */
-export function splitIntoParts(file, size, duration) {
+export function splitIntoParts(file, size, duration, outExt = "mp3") {
   return new Promise((resolve, reject) => {
     const partTarget = PART_LIMIT * 0.92; // safety margin for VBR wobble
     const n = Math.max(2, Math.ceil(size / partTarget));
     if (n > MAX_PARTS) {
       return reject(
-        new Error(`track is ${Math.round(size / 1048576)}MB — would need ${n} parts (limit ${MAX_PARTS})`)
+        new Error(`file is ${Math.round(size / 1048576)}MB — would need ${n} parts (limit ${MAX_PARTS})`)
       );
     }
     // segment length: duration spread evenly across n parts (CBR audio → equal bytes)
     const segTime = Math.max(1, (duration / n) * 0.985).toFixed(3);
     const dir = fs.mkdtempSync(path.join(path.dirname(file), "tgparts-"));
-    const outFmt = path.join(dir, "part%03d.mp3");
+    const outFmt = path.join(dir, `part%03d.${outExt}`);
 
     execFile(
       FFMPEG_BIN,
@@ -505,7 +565,7 @@ export function splitIntoParts(file, size, duration) {
         }
         const parts = fs
           .readdirSync(dir)
-          .filter((f) => f.endsWith(".mp3"))
+          .filter((f) => f.endsWith(`.${outExt}`))
           .sort()
           .map((f) => path.join(dir, f));
         if (parts.length < 2) {
@@ -607,6 +667,25 @@ export function realDeps(token) {
       return go;
     },
 
+    // VIDEO delivery — same pacer as audio (Telegram's per-chat media flood
+    // window applies to every media type). supports_streaming lets big phones
+    // start watching before the whole file lands.
+    sendVideo: (chatId, filePath, meta) => {
+      const go = audioPace.then(async () => {
+        await sleep(AUDIO_SEND_GAP_MS);
+        const buf = fs.readFileSync(filePath);
+        const fd = new FormData();
+        fd.append("chat_id", String(chatId));
+        fd.append("video", new Blob([buf], { type: /webm$/i.test(meta.filename) ? "video/webm" : "video/mp4" }), meta.filename);
+        fd.append("supports_streaming", "true");
+        const caption = `${meta.title}${meta.part ? ` · ${meta.part}` : ""} · ${meta.quality} · ${BRAND}`;
+        fd.append("caption", caption.slice(0, 900));
+        return tgFetch("sendVideo", { chat_id: String(chatId) }, fd);
+      });
+      audioPace = go.then(() => {}, () => {});
+      return go;
+    },
+
     api: async (route, body) => {
       const init =
         body === undefined
@@ -624,7 +703,9 @@ export function realDeps(token) {
       // one slow YouTube round blew the old 30s cap and the user saw
       // "engine unreachable: The operation was aborted due to timeout"
       // (2026-11-30, Spotify link). Same class of long call as fetch-audio.
-      const isLong = route.includes("fetch-audio") || route.includes("spotify-info");
+      // formats probe legitimately runs long too: full yt-dlp -J extraction
+      // (EJS challenge solve) can take up to ~45s on a throttled network
+      const isLong = route.includes("fetch-audio") || route.includes("spotify-info") || route.includes("formats");
       // 660s > the engine's 600s per-run yt-dlp cap — one full slow run + its
       // response must still fit inside the bot's window
       const timeoutMs = isLong ? 660_000 : 30_000;
@@ -749,6 +830,8 @@ const EDIT_MIN_MS = 1300;      // Telegram edit rate-limit safety
 const HELP = [
   "YouTube / Spotify লিংক পাঠান — বাকিটা বাটনে।",
   "• গানের নাম লিখলেও সার্চ হবে",
+  "• 🎵 Audio (MP3 64–320 kbps) বা 🎬 Video (144p–4K MP4/WebM) —",
+  "  video resolution গুলো প্রতিটা ভিডিওর আসল ফরম্যাট থেকে আসে",
   "• প্লেলিস্ট → ট্র্যাক বাছুন, তারপর ⬇ Download",
   "• ডাউনলোড চলাকালীন লাইভ % দেখা যায়, ✖ Cancel আছে",
   "• ব্যস্ত থাকলে নতুন লিংক কিউতে ঢুকবে",
@@ -775,17 +858,31 @@ const modeBtn = (sess) =>
   );
 
 const modeText = (sess) =>
-  sess.mode === "manual"
-    ? [
-        "✋ Manual mode চালু —",
-        `প্রতিটা লিংক ${sess.quality}kbps-এ সাথে সাথে ডাউনলোড হবে।`,
-        "কোয়ালিটি বদলাতে /quality।",
-      ].join("\n")
-    : [
-        "🤖 Auto mode চালু —",
-        "ভিডিও → কোয়ালিটি বাছবেন, প্লেলিস্ট → ট্র্যাক বাছবেন।",
-        "নিচের বাটনে tap করলে Manual (সাথে সাথে ডাউনলোড)।",
-      ].join("\n");
+  [
+    sess.mode === "manual"
+      ? [
+          "✋ Manual mode চালু —",
+          `প্রতিটা লিংক সাথে সাথে ডাউনলোড হবে: ${mediaLabel(sess)}`,
+          "কোয়ালিটি/রেজোলিউশন বদলাতে /quality (🎬 Video-ও সেখানেই)।",
+        ]
+      : [
+          "🤖 Auto mode চালু —",
+          "ভিডিও → লিংক দিলে 🎵 Audio / 🎬 Video কোয়ালিটি বাছবেন, প্লেলিস্ট → ট্র্যাক বাছবেন।",
+          "নিচের বাটনে tap করলে Manual (সাথে সাথে ডাউনলোড)।",
+        ],
+    "",
+    `ডাউনলোড ধরন: ${mediaLabel(sess)} — নিচের 🎵 Audio / 🎬 Video বাটনে বদলান`,
+    "✋ Manual + 🎬 Video = প্রতিটা লিংক সরাসরি ভিডিও ডাউনলোড হবে",
+  ].flat().join("\n");
+
+/** /mode panel = engine mode + DOWNLOAD MEDIA kind (audio vs video) */
+const modePanelRows = (sess) => [
+  [modeBtn(sess)],
+  [
+    B(`${sess.media === "audio" ? "✓ " : ""}🎵 Audio (MP3)`, "mm:audio"),
+    B(`${sess.media === "video" ? "✓ " : ""}🎬 Video (${sess.vheight}p)`, "mm:video"),
+  ],
+];
 
 export function createBot(deps) {
   /** chatId → session */
@@ -810,8 +907,14 @@ export function createBot(deps) {
         chatId, // sessions know their own chat (queue persistence needs it)
         quality: QUALITIES.includes(stored.quality) ? stored.quality : 320,
         mode: stored.mode === "manual" ? "manual" : "auto", // 🤖 auto | ✋ manual
+        // download media kind + video defaults (persisted per chat)
+        media: stored.media === "video" ? "video" : "audio", // 🎵 audio | 🎬 video
+        vheight: VIDEO_HEIGHTS.includes(stored.vheight) ? stored.vheight : 720,
+        vcontainer: stored.vcontainer === "webm" ? "webm" : "mp4",
+        fmt: null,           // dynamic format probe for the pending video (from /api/formats)
         picker: null,        // { tracks, selected:Set, page }
         pendingVideo: null,  // { track } awaiting quality choice
+        vqOpen: false,       // the video-quality keyboard is showing for pendingVideo/picker
         // restored after a crash/restart: in-flight actives go FIRST (they were
         // furthest along), then the pending queue — nothing is lost anymore
         queue: reviveQueue([...(Array.isArray(stored.active) ? stored.active : []), ...(Array.isArray(stored.queue) ? stored.queue : [])]),
@@ -860,11 +963,51 @@ export function createBot(deps) {
 
   /* ---------------- keyboards ---------------- */
 
+  /* audio quality keyboard — the classic rows + the 🎬 entry point */
   const qualityRows = (sess) => [
     QUALITIES.map((q) => B(`${sess.quality === q ? "✓ " : ""}${q} kbps`, `q:${q}`)),
+    [B("🎬 Video quality…", "media:video")],
     [modeBtn(sess)],
     [B("✖ Cancel", "cx")],
   ];
+
+  /* video quality keyboard — heights ONLY from the real format probe
+     (sess.fmt); until it lands nothing is tappable, so an unavailable
+     resolution can never be offered as a button */
+  const videoQualityRows = (sess) => {
+    const fmt = sess.fmt;
+    const rows = [];
+    if (fmt?.video?.length) {
+      const hs = fmt.video.map((v) => v.height);
+      for (let i = 0; i < hs.length; i += 4) {
+        rows.push(hs.slice(i, i + 4).map((h) => B(`${sess.vheight === h ? "✓ " : ""}${h}p`, `vh:${h}`)));
+      }
+      const cts = fmt.containers?.length ? fmt.containers : ["mp4"];
+      if (cts.length > 1) {
+        rows.push(cts.map((c) => B(`${sess.vcontainer === c ? "✓ " : ""}${c.toUpperCase()}`, `vc:${c}`)));
+      }
+    } else {
+      rows.push([B("⏳ Detecting formats…", "noop")]);
+    }
+    rows.push([B("🎵 Audio instead", "media:audio")]);
+    rows.push([modeBtn(sess)]);
+    rows.push([B("✖ Cancel", "cx")]);
+    return rows;
+  };
+
+  const pendingVideoText = (sess) => {
+    const pv = sess.pendingVideo;
+    if (!pv) return "";
+    const t = pv.track;
+    let sizeLine = "";
+    if (sess.vqOpen && sess.fmt?.video?.length) {
+      const v = sess.fmt.video.find((x) => x.height === sess.vheight);
+      if (v?.sizeBytes) sizeLine = `\n📦 ~${Math.max(1, Math.round(v.sizeBytes / 1048576))}MB · ${v.height}p ${sess.vcontainer}`;
+    }
+    return `${sess.vqOpen ? "🎬" : "🎵"} ${t.title}\n👤 ${t.author}${t.duration ? `\n⏱ ${t.duration}` : ""}${sizeLine}\n\n${
+      sess.vqOpen ? "Tap a video quality to download:" : "Tap a quality to download — 🎵 Audio or 🎬 Video:"
+    }`;
+  };
 
   /* search results (source-bot parity): the list itself is the keyboard */
   const searchRows = (sess) => {
@@ -919,7 +1062,7 @@ export function createBot(deps) {
     }
     const count = p.selected.size || n;
     rows.push([B(`⬇ Download ${count}`, "go")]);
-    rows.push([B(`🎚 ${sess.quality} kbps`, "qual"), B("✖ Cancel", "cx")]);
+    rows.push([B(`🎵 ${sess.quality} kbps`, "qual"), B(`🎬 ${sess.vheight}p`, "qualv"), B("✖ Cancel", "cx")]);
     rows.push([modeBtn(sess)]);
     return rows;
   };
@@ -962,17 +1105,19 @@ export function createBot(deps) {
 
   /* ---------------- queue + runner ---------------- */
 
-  // MULTI-USER: the engine caches/dedupes per videoId+bitrate, so two chats
-  // asking for the SAME track share one engine job. Killing that job because
-  // ONE user tapped Cancel would murder the other user's download too — so
-  // only send the engine cancel when nobody else is still using the key.
-  function jobKeyBusyElsewhere(selfChatId, videoId, quality) {
+  // MULTI-USER: the engine caches/dedupes per job key (audio id:bitrate,
+  // video id:vHEIGHT[w]), so two chats asking for the SAME track at the SAME
+  // quality share one engine job. Killing that job because ONE user tapped
+  // Cancel would murder the other user's download too — so only send the
+  // engine cancel when nobody else is still using the key.
+  function jobKeyBusyElsewhere(selfChatId, job) {
+    const key = jobKeyOf(job);
     for (const [cid, s] of sessions) {
       if (cid === selfChatId) continue;
       for (const a of s.actives.values()) {
-        if (a.track?.videoId === videoId && a.quality === quality) return true;
+        if (jobKeyOf(a) === key) return true;
       }
-      if (s.queue.some((j) => j.track.videoId === videoId && j.quality === quality)) return true;
+      if (s.queue.some((j) => jobKeyOf(j) === key)) return true;
     }
     return false;
   }
@@ -1042,7 +1187,9 @@ export function createBot(deps) {
         const line = L.sending
           ? "📤 sending to Telegram…"
           : L.phase === "encoding"
-            ? "🎧 encoding MP3…"
+            ? L.kind === "video"
+              ? "🎬 merging streams…"
+              : "🎧 encoding MP3…"
             : L.pct != null
               ? `${bar(L.pct)} ${Math.round(L.pct)}%${L.speed ? ` · ${L.speed}` : ""}${L.eta ? ` · ETA ${L.eta}` : ""}`
               : "🔄 starting…";
@@ -1114,15 +1261,15 @@ export function createBot(deps) {
         const job = sess.queue.shift();
         if (!job) break;
         persistQueue(sess.chatId, sess); // job left the queue → persist
-        const key = `${job.track.videoId}:${job.quality}`;
-        sess.actives.set(key, { track: job.track, quality: job.quality });
+        const key = jobKeyOf(job);
+        sess.actives.set(key, job); // the FULL job (audio or video spec)
         persistQueue(sess.chatId, sess); // actives changed → persist
-        live.set(key, { title: job.track.title, phase: "starting" });
+        live.set(key, { title: job.track.title, phase: "starting", kind: isVideoJob(job) ? "video" : "audio" });
 
         try {
           const res = await fetchTrack(sess, job);
           if (res === "cancelled") {
-            skipped.push({ track: job.track, quality: job.quality });
+            skipped.push(job);
             sess.cancelRequested = true; // user wants the WHOLE run gone
             break;
           }
@@ -1152,7 +1299,7 @@ export function createBot(deps) {
                 continue;
               }
             }
-            failed.push({ track: job.track, quality: job.quality, error: friendlyError(res) });
+            failed.push({ ...job, error: friendlyError(res) });
           } else {
             const L = live.get(key);
             if (L) L.sending = true;
@@ -1179,7 +1326,7 @@ export function createBot(deps) {
               }
               await ensureStatusMsg();
             } else {
-              failed.push({ track: job.track, quality: job.quality, error: friendlyError(String(sentOk).slice(0, 160)) });
+              failed.push({ ...job, error: friendlyError(String(sentOk).slice(0, 160)) });
             }
           }
         } finally {
@@ -1287,7 +1434,7 @@ export function createBot(deps) {
    * | { file, filename, bitrate }.
    */
   async function fetchTrack(sess, job) {
-    const key = `${job.track.videoId}:${job.quality}`;
+    const key = jobKeyOf(job);
     while (fetchInflight.has(key)) {
       try { await fetchInflight.get(key); } catch { /* predecessor failed — try our own fetch */ }
     }
@@ -1295,9 +1442,11 @@ export function createBot(deps) {
       try {
         const params = () => ({
           videoId: job.track.videoId,
-          bitrate: job.quality,
           title: job.track.title,
           author: job.track.author,
+          ...(isVideoJob(job)
+            ? { mode: "video", height: job.height, container: job.container ?? "mp4" }
+            : { bitrate: job.quality }),
         });
         // ENGINE BUSY (503, queue at its load-shedding cap): wait and retry
         // instead of failing the track — the queue drains as other users'
@@ -1316,7 +1465,7 @@ export function createBot(deps) {
           if (res.data?.cancelled || /cancel/i.test(String(res.data?.error))) return "cancelled";
           throw new Error(res.data?.hint || res.data?.error || `HTTP ${res.status}`);
         }
-        let { path: file, filename, bitrate } = res.data;
+        let { path: file, filename, bitrate, mode } = res.data;
         let tmpDir = null;
         let privateFile;
         try {
@@ -1341,15 +1490,17 @@ export function createBot(deps) {
             if (retry.data?.cancelled || /cancel/i.test(String(retry.data?.error))) return "cancelled";
             throw new Error(`re-fetch after vanished file failed: ${retry.data?.hint || retry.data?.error || `HTTP ${retry.status}`}`);
           }
-          ({ path: file, filename, bitrate } = retry.data);
+          ({ path: file, filename, bitrate, mode } = retry.data);
           tmpDir = fs.mkdtempSync(path.join(path.dirname(file), "job-"));
           privateFile = path.join(tmpDir, filename.replace(/[\\/:*?"<>|]+/g, "_"));
           fs.copyFileSync(file, privateFile);
         }
-        deps.removeFile(file); // auto-clean: engine cache copy released right away
-        return { file: privateFile, tmpDir, filename, bitrate };
+        // NOTE: the engine cache copy is intentionally KEPT (the sweeper's
+        // TTL + cache cap own it) — repeats land on the cache instantly and
+        // the same-song dedupe never has its file pulled out from under it
+        return { file: privateFile, tmpDir, filename, bitrate, mode: mode ?? (isVideoJob(job) ? "video" : "audio") };
       } catch (e) {
-        deps.log(`fetchTrack ${job.track.videoId}:${job.quality} (${job.track.title}) failed: ${String(e.message).slice(0, 120)}`);
+        deps.log(`fetchTrack ${jobKeyOf(job)} (${job.track.title}) failed: ${String(e.message).slice(0, 120)}`);
         return String(e.message).slice(0, 160);
       }
     })();
@@ -1363,15 +1514,17 @@ export function createBot(deps) {
 
   /** send a fetched file (with the part-splitter) and clean everything up */
   async function deliverFile(chatId, sess, fetched, job) {
-    const { file, tmpDir, filename, bitrate } = fetched;
+    const { file, tmpDir, filename, bitrate, mode } = fetched;
     try {
       const meta = {
         filename,
         title: job.track.title,
         author: job.track.author,
-        bitrate,
+        // caption quality: video → "720p mp4", audio → "320kbps"
+        quality: mode === "video" ? jobLabel(job) : filename.includes("[source]") ? "source m4a" : `${bitrate}kbps`,
+        videoId: job.track.videoId, // for the one-tap full-file website link
       };
-      const partsSent = await sendMaybeChunked(chatId, file, meta);
+      await sendMaybeChunked(chatId, file, meta, mode === "video" ? "video" : "audio");
       return true;
     } catch (e) {
       return String(e.message).slice(0, 160);
@@ -1380,25 +1533,46 @@ export function createBot(deps) {
     }
   }
 
-  async function sendMaybeChunked(chatId, file, meta) {
+  /** audio → sendAudio · video → sendVideo. Anything over Telegram's 50MB bot
+   *  cap is split into ≤45MB parts with ffmpeg stream-copy (no re-encode) and
+   *  sent as playable parts — audio keeps its classic part flow. */
+  async function sendMaybeChunked(chatId, file, meta, kind = "audio") {
     const size = fs.statSync(file).size;
+    const send = kind === "video" ? deps.sendVideo : deps.sendAudio;
     if (size <= PART_LIMIT) {
-      await deps.sendAudio(chatId, file, meta);
+      await send(chatId, file, meta);
       return 1;
     }
-    // big track → probe duration, split, send parts
+    // big file → probe duration, split, send parts
     const duration = await probeDuration(file);
-    const { dir, parts } = await splitIntoParts(file, size, duration);
-    deps.log(`chunking ${(size / 1048576).toFixed(1)}MB → ${parts.length} parts (dur ${Math.round(duration)}s)`);
+    const ext = (meta.filename.match(/\.([a-z0-9]+)$/i)?.[1] ?? (kind === "video" ? "mp4" : "mp3")).toLowerCase();
+    const { dir, parts } = await splitIntoParts(file, size, duration, ext);
+    deps.log(`chunking ${(size / 1048576).toFixed(1)}MB → ${parts.length} ${ext} parts (dur ${Math.round(duration)}s)`);
     try {
       for (let i = 0; i < parts.length; i++) {
-        const base = meta.filename.replace(/\.mp3$/, "");
-        await deps.sendAudio(chatId, parts[i], {
+        const base = meta.filename.replace(/\.[a-z0-9]+$/i, "");
+        await send(chatId, parts[i], {
           ...meta,
-          filename: `${base} part${i + 1}-${parts.length}.mp3`,
+          filename: `${base} part${i + 1}-${parts.length}.${ext}`,
           part: `part ${i + 1}/${parts.length} of ${Math.round(size / 1048576)}MB`,
         });
       }
+      // WHY parts exist: Telegram's Bot API caps one upload at 50MB. The
+      // website has NO size cap and the engine cache still holds this exact
+      // file — so offer a one-tap single-file alternative with the video
+      // prefetched (?url= opens + analyzes it automatically, download lands
+      // on the cache). Best effort: quick tunnels can change URL on restart.
+      try {
+        const tunnel = await tunnelUrl("tunnel-http");
+        if (tunnel && meta.videoId) {
+          const link = `${tunnel}/?url=${encodeURIComponent(`https://youtu.be/${meta.videoId}`)}`;
+          await deps.tgCall("sendMessage", {
+            chat_id: String(chatId),
+            text: `ℹ️ Telegram bot আপলোডে 50MB লিমিট — তাই ${parts.length}টি অংশে এলো।\n🌐 একবারে পুরো ফাইল চাইলে (parts ছাড়া): ${link}`,
+            disable_web_page_preview: true,
+          });
+        }
+      } catch { /* link is a bonus, never fail the delivery */ }
       return parts.length;
     } finally {
       try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* noop */ }
@@ -1419,14 +1593,16 @@ export function createBot(deps) {
     /* ✋ MANUAL mode: link → download starts INSTANTLY with the saved quality.
        No quality question, no track picker — exactly like a downloader bot. */
     if (sess.mode === "manual") {
+      // Manual downloads respect the saved MEDIA kind too: 🎵 audio → bitrate,
+      // 🎬 video → height+container (no questions, exactly like before)
       const q = sess.quality;
       if (d.type === "video") {
         const t = d.track;
         const busy = !!(sess.actives.size || sess.queue.length); // actives is a Map — the old `sess.active` never existed, so "queued" wording never showed
-        enqueue(sess, [{ track: t, quality: q }]);
+        enqueue(sess, [jobFromMedia(sess, t)]);
         await send(
           chatId,
-          `✋ Manual mode · ${q}kbps${spTag ? ` · ${spTag}` : ""} — download ${busy ? "queued" : "started"}:\n🎵 ${t.title}\n👤 ${t.author}`
+          `✋ Manual mode · ${mediaLabel(sess)}${spTag ? ` · ${spTag}` : ""} — download ${busy ? "queued" : "started"}:\n🎵 ${t.title}\n👤 ${t.author}`
         );
         pump(chatId);
         return;
@@ -1437,10 +1613,10 @@ export function createBot(deps) {
       const list = tracks.slice(0, cap);
       enqueue(
         sess,
-        list.map((t) => ({ track: t, quality: q }))
+        list.map((t) => jobFromMedia(sess, t))
       );
       const spLine = spTag ? `${spTag} (${d.matchedCount ?? list.length}/${d.trackCount ?? tracks.length} songs)\n` : "";
-      const msg = `${spLine}✋ Manual mode · ${q}kbps — queueing ALL ${list.length}${tracks.length > cap ? ` (of ${tracks.length})` : ""} tracks:\n📋 ${d.title}`;
+      const msg = `${spLine}✋ Manual mode · ${mediaLabel(sess)} — queueing ALL ${list.length}${tracks.length > cap ? ` (of ${tracks.length})` : ""} tracks:\n📋 ${d.title}`;
       if (placeholderId) await editMsg(chatId, placeholderId, msg);
       else await send(chatId, msg);
       pump(chatId);
@@ -1451,10 +1627,16 @@ export function createBot(deps) {
       const t = d.track;
       const busy = !!(sess.actives.size || sess.queue.length); // actives is a Map (was: nonexistent sess.active)
       sess.pendingVideo = { track: t };
+      sess.vqOpen = false;
+      // DYNAMIC FORMATS: probe in the background so the 🎬 Video keyboard is
+      // ready the instant the user taps it (no page reload, no waiting)
+      void getFormats(deps, t.videoId).then((f) => {
+        if (sess.pendingVideo?.track.videoId === t.videoId && f) sess.fmt = f;
+      });
       const note = busy
         ? "\n\n(downloads are running — this one joins the queue)"
         : "";
-      const vtext = `${spTag ? `${spTag}\n` : ""}🎵 ${t.title}\n👤 ${t.author}${t.duration ? `\n⏱ ${t.duration}` : ""}${note}\n\nTap a quality to download:`;
+      const vtext = `${spTag ? `${spTag}\n` : ""}🎵 ${t.title}\n👤 ${t.author}${t.duration ? `\n⏱ ${t.duration}` : ""}${note}\n\nTap a quality to download — 🎵 Audio or 🎬 Video:`;
       const vkb = { reply_markup: kb(qualityRows(sess)) };
       // the watch+list “video only” tap passes its own message id → EDIT it into
       // the picker instead of stacking another message on top of the choice
@@ -1505,11 +1687,9 @@ export function createBot(deps) {
       // immediate visible feedback — the old tap showed nothing (spinner only)
       await editMsg(chatId, messageId, "🛑 Cancelling — stopping downloads and clearing the queue…", kb([]));
       for (const a of sess.actives.values()) {
-        if (!jobKeyBusyElsewhere(chatId, a.track?.videoId, a.quality)) {
+        if (!jobKeyBusyElsewhere(chatId, a)) {
           // nobody else needs this engine job — kill it for real
-          await deps
-            .api("/api/cancel", { videoId: a.track.videoId, bitrate: a.quality })
-            .catch(() => {});
+          await deps.api("/api/cancel", cancelBody(a)).catch(() => {});
         }
       }
       // (shared job: the other user's download keeps running; this chat just
@@ -1520,7 +1700,7 @@ export function createBot(deps) {
     if (data === "retry") {
       const failed = sess.lastFailed.splice(0);
       if (!failed.length) return answerCb(cbId);
-      enqueue(sess, failed.map((f) => ({ track: f.track, quality: f.quality })));
+      enqueue(sess, failed.map(({ error, ...job }) => job));
       await answerCb(cbId);
       await send(chatId, `🔁 Retrying ${failed.length} track${failed.length > 1 ? "s" : ""}…`);
       pump(chatId);
@@ -1543,6 +1723,8 @@ export function createBot(deps) {
       sess.pendingVideo = null;
       sess.searchResults = null;
       sess.pendingPlaylistLink = null;
+      sess.vqOpen = false;
+      sess.fmt = null;
       await answerCb(cbId);
       await editMsg(chatId, messageId, "✖ Cancelled. Send a new link anytime.", kb([]));
       return;
@@ -1560,19 +1742,23 @@ export function createBot(deps) {
       const track = { videoId: r.videoId, title: r.title, author: r.author, duration: r.duration };
       if (sess.mode === "manual") {
         const busy = sess.actives.size > 0 || sess.queue.length > 0;
-        enqueue(sess, [{ track, quality: sess.quality }]);
+        enqueue(sess, [jobFromMedia(sess, track)]);
         await editMsg(
           chatId,
           messageId,
-          `✋ Manual mode · ${sess.quality}kbps — download ${busy ? "queued" : "started"}:\n🎵 ${track.title}\n👤 ${track.author}`
+          `✋ Manual mode · ${mediaLabel(sess)} — download ${busy ? "queued" : "started"}:\n🎵 ${track.title}\n👤 ${track.author}`
         );
         pump(chatId);
       } else {
         sess.pendingVideo = { track };
+        sess.vqOpen = false;
+        void getFormats(deps, track.videoId).then((f) => {
+          if (sess.pendingVideo?.track.videoId === track.videoId && f) sess.fmt = f;
+        });
         await editMsg(
           chatId,
           messageId,
-          `🎵 ${track.title}\n👤 ${track.author}${track.duration ? `\n⏱ ${track.duration}` : ""}\n\nTap a quality to download:`,
+          `🎵 ${track.title}\n👤 ${track.author}${track.duration ? `\n⏱ ${track.duration}` : ""}\n\nTap a quality to download — 🎵 Audio or 🎬 Video:`,
           { reply_markup: kb(qualityRows(sess)) }
         );
       }
@@ -1624,16 +1810,101 @@ export function createBot(deps) {
       if (sess.picker) {
         await editMsg(chatId, messageId, pickerText(sess), { reply_markup: kb(pickerRows(sess)) });
       } else if (sess.pendingVideo) {
-        const t = sess.pendingVideo.track;
         const note = sess.mode === "manual" ? "\n\n✋ Manual ON — next link downloads instantly." : "";
         await editMsg(
           chatId,
           messageId,
-          `🎵 ${t.title}\n👤 ${t.author}${t.duration ? `\n⏱ ${t.duration}` : ""}${note}\n\nTap a quality to download:`,
+          `${pendingVideoText(sess).split("\n\n")[0]}${note}\n\nTap a quality to download — 🎵 Audio or 🎬 Video:`,
           { reply_markup: kb(qualityRows(sess)) }
         );
       } else {
-        await editMsg(chatId, messageId, modeText(sess), { reply_markup: kb([[modeBtn(sess)]]) });
+        await editMsg(chatId, messageId, modeText(sess), { reply_markup: kb(modePanelRows(sess)) });
+      }
+      return;
+    }
+
+    // ---- MEDIA KIND from the /mode panel (mm:) — sets the download kind ----
+    if (data === "mm:audio" || data === "mm:video") {
+      const wantVideo = data === "mm:video";
+      sess.media = wantVideo ? "video" : "audio";
+      sess.vqOpen = false;
+      saveChatState(chatId, { media: sess.media, vheight: sess.vheight, vcontainer: sess.vcontainer, quality: sess.quality, mode: sess.mode });
+      await answerCb(cbId);
+      await editMsg(chatId, messageId, modeText(sess), { reply_markup: kb(modePanelRows(sess)) });
+      return;
+    }
+
+    // ---- MEDIA KIND: 🎬 Video ⇄ 🎵 Audio (the separate Audio/Video options) --
+    if (data === "media:video" || data === "media:audio") {
+      const wantVideo = data === "media:video";
+      sess.media = wantVideo ? "video" : "audio";
+      sess.vqOpen = wantVideo;
+      saveChatState(chatId, { media: sess.media, vheight: sess.vheight, vcontainer: sess.vcontainer, quality: sess.quality, mode: sess.mode });
+      await answerCb(cbId);
+
+      // pending video → redraw as the video quality keyboard (probe FIRST if
+      // it hasn't landed — only real resolutions become buttons)
+      if (sess.pendingVideo) {
+        if (wantVideo && !sess.fmt) {
+          await editMsg(chatId, messageId, `${pendingVideoText(sess).split("\n\n")[0]}\n\n⏳ Detecting available video formats…`, kb([]));
+          const f = await getFormats(deps, sess.pendingVideo.track.videoId, true);
+          if (sess.pendingVideo) sess.fmt = f;
+        }
+        await editMsg(chatId, messageId, pendingVideoText(sess), { reply_markup: kb(wantVideo ? videoQualityRows(sess) : qualityRows(sess)) });
+        // SPEED: warm the default video into the engine cache while the user
+        // reads the keyboard — a tap on the default height then lands ~instant
+        if (wantVideo && sess.fmt && (sess.fmt.durationSec ?? 0) <= 900) {
+          void deps
+            .api("/api/prefetch", { videoId: sess.pendingVideo.track.videoId, mode: "video", height: sess.vheight, container: sess.vcontainer })
+            .catch(() => {});
+        }
+        return;
+      }
+      // playlist picker → back to the picker with the media-aware buttons
+      if (sess.picker) {
+        await editMsg(chatId, messageId, pickerText(sess), { reply_markup: kb(pickerRows(sess)) });
+        return;
+      }
+      await editMsg(chatId, messageId, wantVideo ? "🎬 Video mode — send a YouTube link and tap a resolution." : "🎵 Audio mode — send a link and tap a bitrate.", kb([]));
+      return;
+    }
+
+    // video quality taps (from the pending-video keyboard or the picker's 🎬)
+    if (data.startsWith("vh:")) {
+      const h = Number(data.slice(3));
+      if (!VIDEO_HEIGHTS.includes(h)) return answerCb(cbId);
+      sess.vheight = h;
+      sess.vqOpen = true;
+      saveChatState(chatId, { vheight: h, vcontainer: sess.vcontainer, media: "video" });
+      // picker context: choose the quality for the playlist, back to the picker
+      if (sess.picker) {
+        sess.media = "video";
+        await answerCb(cbId);
+        await editMsg(chatId, messageId, pickerText(sess), { reply_markup: kb(pickerRows(sess)) });
+        return;
+      }
+      const pv = sess.pendingVideo;
+      sess.pendingVideo = null;
+      sess.vqOpen = false;
+      if (pv) {
+        enqueue(sess, [{ track: pv.track, height: h, container: sess.vcontainer }]); // before awaits — cancel must see it
+        await answerCb(cbId);
+        pump(chatId);
+      } else {
+        await answerCb(cbId);
+        await send(chatId, `🎬 Default video quality set: ${h}p — links in Video mode download at it instantly.`);
+      }
+      return;
+    }
+
+    // video container taps (mp4/webm) — redraw the video keyboard
+    if (data.startsWith("vc:")) {
+      const c = data.slice(3) === "webm" ? "webm" : "mp4";
+      sess.vcontainer = c;
+      saveChatState(chatId, { vcontainer: c });
+      await answerCb(cbId);
+      if (sess.pendingVideo) {
+        await editMsg(chatId, messageId, pendingVideoText(sess), { reply_markup: kb(videoQualityRows(sess)) });
       }
       return;
     }
@@ -1643,7 +1914,7 @@ export function createBot(deps) {
       const q = Number(data.slice(2));
       if (!QUALITIES.includes(q)) return answerCb(cbId);
       sess.quality = q;
-      saveChatState(chatId, { quality: q, mode: sess.mode });
+      saveChatState(chatId, { quality: q, mode: sess.mode, media: sess.media, vheight: sess.vheight, vcontainer: sess.vcontainer });
 
       if (sess.picker) {
         await answerCb(cbId);
@@ -1667,7 +1938,7 @@ export function createBot(deps) {
 
     // picker actions (with an expired-picker guard: analysis can take seconds,
     // and a tap that lands before the picker exists must not be silently lost)
-    if (!sess.picker && /^(t:|all$|pgall$|p:|go$|qual$)/.test(data)) {
+    if (!sess.picker && /^(t:|all$|pgall$|p:|go$|qual$|qualv$)/.test(data)) {
       await answerCb(cbId);
       await editMsg(chatId, messageId, "⌛ This track picker has expired — send the playlist link again.");
       return;
@@ -1709,13 +1980,28 @@ export function createBot(deps) {
           { reply_markup: kb(qualityRows(sess)) });
         return;
       }
+      if (data === "qualv") {
+        await answerCb(cbId);
+        sess.vqOpen = true;
+        if (!sess.fmt) {
+          // dynamic probe for the playlist's representative (first) track —
+          // only the heights it actually has become buttons
+          await editMsg(chatId, messageId, "⏳ Detecting available video formats…", kb([]));
+          const f = await getFormats(deps, p.tracks[0]?.videoId ?? "", true);
+          if (f) sess.fmt = f;
+        }
+        await editMsg(chatId, messageId,
+          `🎬 Pick video quality for this playlist — current: ${sess.vheight}p ${sess.vcontainer}`,
+          { reply_markup: kb(videoQualityRows(sess)) });
+        return;
+      }
       if (data === "go") {
         const sel = p.selected.size ? [...p.selected].sort((a, b) => a - b) : p.tracks.map((_, i) => i);
-        const jobs = sel.map((i) => ({ track: p.tracks[i], quality: sess.quality }));
+        const jobs = sel.map((i) => jobFromMedia(sess, p.tracks[i]));
         sess.picker = null;
         enqueue(sess, jobs); // synchronously FIRST — a /cancel arriving mid-edit must see the queue
         await answerCb(cbId);
-        await editMsg(chatId, messageId, `📦 ${sel.length} track${sel.length > 1 ? "s" : ""} · ${sess.quality}kbps — starting queue…`);
+        await editMsg(chatId, messageId, `📦 ${sel.length} track${sel.length > 1 ? "s" : ""} · ${mediaLabel(sess)} — starting queue…`);
         pump(chatId);
         return;
       }
@@ -1753,7 +2039,7 @@ export function createBot(deps) {
 
     if (/^\/start/.test(text)) {
       return send(chatId, `👋 ${BRAND} bot — লিংক পাঠান, বাকিটা বাটনে।\n\n${HELP}`, {
-        reply_markup: kb([[modeBtn(sess)]]),
+        reply_markup: kb(modePanelRows(sess)),
       });
     }
     if (/^\/help/.test(text)) {
@@ -1793,12 +2079,16 @@ export function createBot(deps) {
     }
 
     if (/^\/mode/.test(text)) {
-      return send(chatId, modeText(sess), { reply_markup: kb([[modeBtn(sess)]]) });
+      return send(chatId, modeText(sess), { reply_markup: kb(modePanelRows(sess)) });
     }
 
     if (/^\/quality/.test(text)) {
-      return send(chatId, "Tap a quality (also available on every link):", {
-        reply_markup: kb([QUALITIES.map((x) => B(`${x} kbps`, `q:${x}`)), [modeBtn(sess)]]),
+      return send(chatId, "Tap a default quality — 🎵 audio bitrate or 🎬 video resolution (also offered on every link):", {
+        reply_markup: kb([
+          QUALITIES.map((x) => B(`${sess.quality === x ? "✓ " : ""}${x} kbps`, `q:${x}`)),
+          [2160, 1440, 1080, 720, 480, 360].map((h) => B(`${sess.vheight === h ? "✓ " : ""}${h}p`, `vh:${h}`)),
+          [modeBtn(sess)],
+        ]),
       });
     }
 
@@ -1841,10 +2131,10 @@ export function createBot(deps) {
     if (/^\/jobs/.test(text)) {
       const lines = [];
       [...sess.actives.values()].forEach((a) =>
-        lines.push(`▶ এখন চলছে: ${a.track.title.slice(0, 55)} · ${a.quality}kbps`)
+        lines.push(`▶ এখন চলছে: ${a.track.title.slice(0, 55)} · ${jobLabel(a)}`)
       );
       sess.queue.forEach((j, i) =>
-        lines.push(`${i + 1}. ⏳ ${j.track.title.slice(0, 55)} · ${j.quality}kbps`)
+        lines.push(`${i + 1}. ⏳ ${j.track.title.slice(0, 55)} · ${jobLabel(j)}`)
       );
       let engineLine = "Engine: unreachable";
       try {

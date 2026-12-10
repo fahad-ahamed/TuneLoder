@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import fs from "fs";
-import { resolveAudio, cookiesEnabled } from "@/lib/ytd/providers";
+import { resolveAudio, resolveVideo, cookiesEnabled, VIDEO_HEIGHTS, type VideoContainer } from "@/lib/ytd/providers";
 import { hasInternalKey, getInternalKey } from "@/lib/ytd/internalkey";
 import { startSweeper, scheduleRemoval } from "@/lib/ytd/cleanup";
 
@@ -8,7 +8,17 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 // no maxDuration — self-hosted VPS has no execution-time limit
 
-const ALLOWED_BITRATES = [320, 256, 192, 128, 96, 64];
+function validBitrate(n: unknown): number | null {
+  const v = Number(n);
+  return Number.isFinite(v) && Number.isInteger(v) && v >= 32 && v <= 320 ? v : null;
+}
+function validHeight(n: unknown): number | null {
+  const v = Number(n);
+  return (VIDEO_HEIGHTS as readonly number[]).includes(v) ? v : null;
+}
+function validContainer(c: unknown): VideoContainer {
+  return c === "webm" ? "webm" : "mp4";
+}
 
 function safeName(s: string, fallback: string): string {
   const clean = s
@@ -27,6 +37,8 @@ function safeName(s: string, fallback: string): string {
  * instead of streaming. Protected by the shared internal key
  * (data/internal-key.json → header `x-internal-key`) — it used to expose
  * server file paths with no auth at all.
+ * `mode:"video"` (+ height, container) resolves the merged video file; audio
+ * behavior (body shape, key header, error contract) is unchanged.
  */
 export async function POST(req: NextRequest) {
   // materialize the shared key file on every hit — the bot reads this same
@@ -38,6 +50,9 @@ export async function POST(req: NextRequest) {
   let body: {
     videoId?: string;
     bitrate?: number;
+    mode?: string;
+    height?: number;
+    container?: string;
     title?: string;
     author?: string;
   };
@@ -51,13 +66,19 @@ export async function POST(req: NextRequest) {
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
     return Response.json({ ok: false, error: "Missing or invalid videoId" }, { status: 400 });
   }
-  const bitrate = ALLOWED_BITRATES.includes(Number(body.bitrate)) ? Number(body.bitrate) : 320;
+  const mode = body.mode === "video" ? "video" : "audio";
   const title = (body.title ?? "").slice(0, 200) || `YouTube ${videoId}`;
   const author = (body.author ?? "").slice(0, 200) || "Unknown";
 
   startSweeper();
 
-  const resolved = await resolveAudio(videoId, bitrate);
+  const h = validHeight(body.height) ?? 720;
+  const br = validBitrate(body.bitrate) ?? 320;
+  const ct = validContainer(body.container);
+
+  const resolved = mode === "video"
+    ? await resolveVideo(videoId, h, ct)
+    : await resolveAudio(videoId, br);
 
   // LOAD-SHEDDING (see /api/download): honest "busy" instead of hanging the
   // bot's worker on an unbounded pile — the bot retries with backoff.
@@ -100,29 +121,38 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  let mp3File: string | null = null;
+  let outFile: string | null = null;
   try {
     // the engine always lands an on-disk file now (cache or yt-dlp output)
-    mp3File = resolved.localFile ?? null;
-    if (!mp3File || !fs.existsSync(mp3File)) throw new Error("no output produced");
+    outFile = resolved.localFile ?? null;
+    if (!outFile || !fs.existsSync(outFile)) throw new Error("no output produced");
 
-    const size = fs.statSync(mp3File).size;
+    const size = fs.statSync(outFile).size;
+    const ext = (outFile.match(/\.([a-z0-9]+)$/i)?.[1] ?? (mode === "video" ? "mp4" : "mp3")).toLowerCase();
 
-    // safety net: if the bot dies before deleting, this still cleans up
-    // (20 min — generous enough for the chunk-splitter to send many parts)
-    scheduleRemoval(mp3File, 20 * 60_000);
+    // NOTE: no scheduled removal — engine outputs ALWAYS live in the cache dir
+    // (data/audio) and the sweeper's TTL + cache cap own them. The old 20-min
+    // safety net deleted cache copies out from under repeat downloads: a bot
+    // fetch of a cached track erased it 20 min later, so the same track paid a
+    // full re-download. Website repeats already kept cache copies — now the
+    // bot path does too.
 
     return Response.json({
       ok: true,
-      path: mp3File,
-      filename: `${safeName(title, "youtube-audio")} [${bitrate}kbps].mp3`,
+      path: outFile,
+      mode,
+      ...(mode === "video"
+        ? { height: h, container: ext === "webm" ? "webm" : "mp4", filename: `${safeName(title, "youtube-video")} [${h}p].${ext}` }
+        : ext === "mp3"
+          ? { bitrate: br, filename: `${safeName(title, "youtube-audio")} [${br}kbps].mp3` }
+          // passthrough (or any non-mp3 audio): honest name with the real codec
+          : { bitrate: br, filename: `${safeName(title, "youtube-audio")} [source].${ext}` }),
       size,
-      bitrate,
       provider: resolved.provider,
       cached: resolved.cached === true,
     });
   } catch (e) {
-    if (mp3File) scheduleRemoval(mp3File, 5_000);
+    if (outFile) scheduleRemoval(outFile, 5_000);
     return Response.json(
       { ok: false, error: `Conversion failed: ${(e as Error).message}`, logs: resolved.logs.slice(-6) },
       { status: 422 }

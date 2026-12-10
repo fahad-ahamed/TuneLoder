@@ -20,6 +20,8 @@ import {
   Rows3,
   Ban,
   Send,
+  Film,
+  Music,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -82,6 +84,32 @@ type BatchView = {
 
 const BITRATES = [320, 256, 192, 128] as const;
 
+/* ---------------- video mode: dynamic format info ---------------- */
+
+type VideoFormatOption = {
+  height: number;
+  exts: string[];
+  fps?: number;
+  sizeBytes?: number;
+};
+
+/** what /api/formats returned — every option was SEEN in the source's real
+ *  format list (nothing hardcoded; unavailable qualities never appear) */
+type FormatInfo = {
+  videoId: string;
+  title?: string;
+  durationSec?: number;
+  audioKbps: number[];
+  bestAudio?: { kbps?: number; ext: string };
+  video: VideoFormatOption[];
+  containers: string[];
+};
+
+/** one download request shape — the single audio/video difference */
+type MediaSpec =
+  | { mode: "audio"; bitrate: number }
+  | { mode: "video"; height: number; container: "mp4" | "webm" };
+
 /* Spotify quality tiers — shown in place of the YT bitrate chips when a
    Spotify link is analyzed. The download itself still runs through the same
    YT engine at the nearest available bitrate (engine: value below). */
@@ -141,6 +169,14 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [info, setInfo] = useState<Info | null>(null);
   const [bitrate, setBitrate] = useState<number>(320);
+  // download mode: 🎵 audio (MP3, classic flow) | 🎬 video (merged MP4/WebM)
+  const [media, setMedia] = useState<"audio" | "video">("audio");
+  const [height, setHeight] = useState<number>(720);
+  const [vcontainer, setVcontainer] = useState<"mp4" | "webm">("mp4");
+  // dynamic format info for the analyzed source (null until the probe lands) —
+  // chips render from this, so only qualities the source actually has show up
+  const [fmt, setFmt] = useState<FormatInfo | null>(null);
+  const [fmtLoading, setFmtLoading] = useState(false);
   // current analysis came from a Spotify link → quality row shows Spotify tiers
   const [spotifySource, setSpotifySource] = useState(false);
   const [dl, setDl] = useState<Record<string, DlState>>({});
@@ -179,6 +215,21 @@ export default function Home() {
   const inputRef = useRef<HTMLInputElement>(null);
   const prefetched = useRef<Set<string>>(new Set());
   const pfPlaylistKey = useRef<string | null>(null);
+  const autoOpened = useRef(false);
+
+  // one-tap full-file handoff from the bot: /?url=<link> opens the site with
+  // the link already analyzed (the bot sends this for >50MB files that arrive
+  // as Telegram parts — the website has no size cap)
+  useEffect(() => {
+    if (autoOpened.current) return;
+    autoOpened.current = true;
+    const q = new URLSearchParams(window.location.search).get("url");
+    if (q && q.length > 8) {
+      setUrl(q);
+      void analyze(q);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /* client download pool: keeps the browser from hammering the server —
      capped by the ADMIN's engine concurrency (the old code hardcoded 2) */
@@ -220,6 +271,91 @@ export default function Home() {
     setRetryTracks([]);
   }, [info]);
 
+  /* ---------------- DYNAMIC FORMATS: probe what the source really has ------- */
+
+  const fmtKeyRef = useRef<string | null>(null);
+  const fetchFormats = useCallback((videoId: string) => {
+    if (fmtKeyRef.current === videoId) return;
+    fmtKeyRef.current = videoId;
+    setFmtLoading(true);
+    fetch("/api/formats", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ videoId }),
+    })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then((d) => {
+        setFmt(d?.ok && d.videoId === videoId ? (d as FormatInfo) : null);
+      })
+      .catch(() => setFmt(null))
+      .finally(() => setFmtLoading(false));
+  }, []);
+
+  useEffect(() => {
+    fmtKeyRef.current = null;
+    setFmt(null);
+    // single video → its own formats · playlist → the first track's formats as
+    // the representative set (per-track heights vary slightly; the engine
+    // falls back DOWN the ladder ≤H per track, so a chip never dead-ends)
+    if (spotifySource || !info) return;
+    if (info.type === "video") fetchFormats(info.track.videoId);
+    else if (info.tracks[0]) fetchFormats(info.tracks[0].videoId);
+  }, [info, spotifySource, fetchFormats]);
+
+  // SPEED: video warm-up — the moment Video mode is active for a single video
+  // (or the user taps a different resolution/container), start one background
+  // engine job for that exact spec; the download click then lands on the cache
+  // in ~1-2s instead of a fresh 10-60s download. Skipped for long videos (>15
+  // min) to avoid pre-downloading giant files nobody asked for.
+  const vidPrefetched = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (media !== "video" || spotifySource || info?.type !== "video") return;
+    if (fmt?.durationSec != null && fmt.durationSec > 900) return;
+    const videoId = info.track.videoId;
+    const k = `${videoId}:${height}:${vcontainer}`;
+    if (vidPrefetched.current.has(k)) return;
+    vidPrefetched.current.add(k);
+    fetch("/api/prefetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ videoId, mode: "video", height, container: vcontainer }),
+    }).catch(() => {});
+  }, [media, info, spotifySource, height, vcontainer, fmt]);
+
+  // keep the picked video resolution/container INSIDE what the source offers —
+  // a 4K-only source never leaves 2160p, a 360p-max source never leaves 360p
+  useEffect(() => {
+    if (media !== "video" || !fmt?.video?.length) return;
+    const heights = fmt.video.map((v) => v.height);
+    if (!heights.includes(height)) {
+      const below = heights.filter((h) => h <= height);
+      setHeight(below.length ? Math.max(...below) : Math.min(...heights));
+    }
+    if (fmt.containers?.length && !fmt.containers.includes(vcontainer)) {
+      setVcontainer(fmt.containers[0] === "webm" ? "webm" : "mp4");
+    }
+  }, [fmt, media]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // current download spec — the one audio/video difference everywhere below
+  const spec: MediaSpec = useMemo(
+    () =>
+      media === "video"
+        ? { mode: "video", height, container: vcontainer }
+        : { mode: "audio", bitrate },
+    [media, height, vcontainer, bitrate]
+  );
+
+  // audio chips: the classic ladder + whatever audio bitrates the format probe
+  // actually found in the source (Spotify keeps its fixed tiers, untouched)
+  const audioOptions = useMemo(() => {
+    if (spotifySource) {
+      return SPOTIFY_TIERS.map((t) => ({ key: `sp${t.kbps}`, val: t.engine, text: `${t.kbps} kbps · ${t.label}` }));
+    }
+    const set = new Set<number>(BITRATES);
+    for (const k of fmt?.audioKbps ?? []) set.add(k);
+    return [...set].sort((a, b) => b - a).map((b) => ({ key: `yt${b}`, val: b, text: `${b} kbps` }));
+  }, [spotifySource, fmt]);
+
   /* ---------------- ZIP batch preparation (selection changes) ---------------- */
 
   const selectedList: Track[] = useMemo(
@@ -228,8 +364,10 @@ export default function Home() {
   );
 
   // prepared batch follows the selection — debounce 600ms, engine NOT started
+  // (audio/ZIP only — video playlists download as separate MP4s, a multi-GB
+  // ZIP would tie the server up for nothing)
   useEffect(() => {
-    if (info?.type !== "playlist" || plDelivery !== "zip" || selectedList.length === 0) {
+    if (info?.type !== "playlist" || plDelivery !== "zip" || selectedList.length === 0 || media === "video") {
       setPreparedId(null);
       return;
     }
@@ -369,10 +507,11 @@ export default function Home() {
 
   useEffect(() => stopZipPoll, []);
 
-  /* ---------------- SPEED: prefetch single track ---------------- */
+  /* ---------------- SPEED: prefetch single track (audio mode; video warms
+     up through the native-flow prefetch or the download click itself) ------- */
 
   useEffect(() => {
-    if (info?.type === "video") {
+    if (info?.type === "video" && media === "audio") {
       const key = `${info.track.videoId}:${bitrate}`;
       if (!prefetched.current.has(key)) {
         prefetched.current.add(key);
@@ -383,11 +522,11 @@ export default function Home() {
         }).catch(() => {});
       }
     }
-  }, [info, bitrate]);
+  }, [info, bitrate, media]);
 
   // ADMIN OPT-IN: auto-prefetch whole playlists server-side (first 50 tracks)
   useEffect(() => {
-    if (info?.type === "playlist" && engine.autoPrefetch && info.tracks.length > 0) {
+    if (info?.type === "playlist" && media === "audio" && engine.autoPrefetch && info.tracks.length > 0) {
       const k = `${info.playlistId}:${bitrate}`;
       if (pfPlaylistKey.current === k) return;
       pfPlaylistKey.current = k;
@@ -400,7 +539,7 @@ export default function Home() {
         }),
       }).catch(() => {});
     }
-  }, [info, bitrate, engine.autoPrefetch]);
+  }, [info, bitrate, media, engine.autoPrefetch]);
 
   // keep the (free-tier) host warm while someone is actually using the site
   useEffect(() => {
@@ -460,6 +599,12 @@ export default function Home() {
     }
 
     setSpotifySource(false);
+    // SPEED: start the dynamic format probe NOW — in parallel with /api/info —
+    // using the videoId from the URL itself (the probe is the slowest leg of
+    // analyze; running it alongside info instead of after saves seconds and
+    // the server's disk cache makes repeat links instant)
+    const m = target.match(/(?:v=|youtu\.be\/|shorts\/|\/live\/|\/embed\/)([\w-]{11})/);
+    if (m && m[1]) fetchFormats(m[1]);
     try {
       const res = await fetch("/api/info", {
         method: "POST",
@@ -500,10 +645,17 @@ export default function Home() {
 
   /* ---------------- single download (pooled) ---------------- */
 
-  const downloadOne = useCallback(async (t: Track, quality: number): Promise<boolean> => {
+  const downloadOne = useCallback(async (t: Track, dlSpec: MediaSpec): Promise<boolean> => {
     setDl((s) => ({ ...s, [t.videoId]: { status: "queued" } }));
     const t0 = performance.now();
-    const key = `${t.videoId}:${quality}`;
+    // progress key must match the engine's job key: audio `id:320`, video `id:v720[w]`
+    const key = dlSpec.mode === "video"
+      ? `${t.videoId}:v${dlSpec.height}${dlSpec.container === "webm" ? "w" : ""}`
+      : `${t.videoId}:${dlSpec.bitrate}`;
+    const outName = dlSpec.mode === "video"
+      ? `${safeName(t.title)} [${dlSpec.height}p].${dlSpec.container}`
+      : `${safeName(t.title)} [${dlSpec.bitrate}kbps].mp3`;
+    const isVideo = dlSpec.mode === "video";
 
     // live progress: poll the shared engine job (prefetch + download see the same one)
     const poll = setInterval(() => {
@@ -531,7 +683,13 @@ export default function Home() {
         // file (like any other downloader) — the page doesn't hold a blob.
         const u = new URL("/api/download-file", window.location.origin);
         u.searchParams.set("v", t.videoId);
-        u.searchParams.set("b", String(quality));
+        if (isVideo) {
+          u.searchParams.set("mode", "video");
+          u.searchParams.set("h", String(dlSpec.height));
+          u.searchParams.set("c", dlSpec.container);
+        } else {
+          u.searchParams.set("b", String(dlSpec.bitrate));
+        }
         u.searchParams.set("t", t.title);
         u.searchParams.set("a", t.author);
 
@@ -543,7 +701,7 @@ export default function Home() {
         // engine and stream the finished file from the same request.
         const a = document.createElement("a");
         a.href = u.toString();
-        a.download = `${safeName(t.title)} [${quality}kbps].mp3`;
+        a.download = outName;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -554,7 +712,11 @@ export default function Home() {
           const p = await fetch("/api/prefetch", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ videoId: t.videoId, bitrate: quality }),
+            body: JSON.stringify(
+              isVideo
+                ? { videoId: t.videoId, mode: "video", height: dlSpec.height, container: dlSpec.container }
+                : { videoId: t.videoId, bitrate: dlSpec.bitrate }
+            ),
           })
             .then((r) => r.json())
             .catch(() => null);
@@ -635,7 +797,11 @@ export default function Home() {
         fetch("/api/download", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ videoId: t.videoId, bitrate: quality, title: t.title, author: t.author }),
+          body: JSON.stringify(
+            isVideo
+              ? { videoId: t.videoId, mode: "video", height: dlSpec.height, container: dlSpec.container, title: t.title, author: t.author }
+              : { videoId: t.videoId, bitrate: dlSpec.bitrate, title: t.title, author: t.author }
+          ),
         });
       let res = await post();
       for (let busyTry = 0; res.status === 503 && busyTry < 2; busyTry++) {
@@ -650,7 +816,7 @@ export default function Home() {
         throw new Error(msg);
       }
       const blob = await res.blob();
-      saveBlob(blob, `${safeName(t.title)} [${quality}kbps].mp3`);
+      saveBlob(blob, outName);
       setDl((s) => ({
         ...s,
         [t.videoId]: { status: "done", ms: Math.round(performance.now() - t0), sizeKB: Math.round(blob.size / 1024) },
@@ -671,7 +837,7 @@ export default function Home() {
 
   /** pooled: never more than maxConc (admin value, 1–8) browser downloads */
   const startDownload = useCallback(
-    (t: Track, quality: number): Promise<boolean> => {
+    (t: Track, dlSpec: MediaSpec): Promise<boolean> => {
       const p = pool.current;
       const limit = Math.max(1, Math.min(8, maxConc));
       const run = async (): Promise<boolean> => {
@@ -680,7 +846,7 @@ export default function Home() {
         }
         p.running++;
         try {
-          return await downloadOne(t, quality);
+          return await downloadOne(t, dlSpec);
         } finally {
           p.running--;
           const next = p.queued.shift();
@@ -695,13 +861,17 @@ export default function Home() {
   /* ---------------- separate-MP3s batch (with the honest warning) ---------------- */
 
   const downloadList = useCallback(
-    async (list: Track[], quality: number) => {
+    async (list: Track[], dlSpec: MediaSpec) => {
       if (!list.length) return;
       setBatchRunning(true);
       setBatch({ done: 0, total: list.length, failed: 0 });
-      toast.warning(
-        "Chrome will ask “Download multiple files?” — tap ALLOW, or only the first file will arrive."
-      );
+      if (dlSpec.mode === "video") {
+        toast.warning("Videos download one by one — keep this tab open until the batch finishes.");
+      } else {
+        toast.warning(
+          "Chrome will ask “Download multiple files?” — tap ALLOW, or only the first file will arrive."
+        );
+      }
 
       // track 1: direct navigation INSIDE this gesture → guaranteed; the rest:
       // fetch→blob saves with a 2.5s gap (Chrome's limiter accepts blobs more
@@ -715,10 +885,21 @@ export default function Home() {
       if (engine.delivery === "native") {
         const u = new URL("/api/download-file", window.location.origin);
         u.searchParams.set("v", first.videoId);
-        u.searchParams.set("b", String(quality));
+        if (dlSpec.mode === "video") {
+          u.searchParams.set("mode", "video");
+          u.searchParams.set("h", String(dlSpec.height));
+          u.searchParams.set("c", dlSpec.container);
+        } else {
+          u.searchParams.set("b", String(dlSpec.bitrate));
+        }
         u.searchParams.set("t", first.title);
         u.searchParams.set("a", first.author);
-        navigateDownload(u.toString(), `${safeName(first.title)} [${quality}kbps].mp3`);
+        navigateDownload(
+          u.toString(),
+          dlSpec.mode === "video"
+            ? `${safeName(first.title)} [${dlSpec.height}p].${dlSpec.container}`
+            : `${safeName(first.title)} [${dlSpec.bitrate}kbps].mp3`
+        );
         cursor = 1;
         ok++;
         setBatch((b) => (b ? { ...b, done: 1 } : b));
@@ -728,7 +909,7 @@ export default function Home() {
       const worker = async () => {
         while (cursor < list.length) {
           const t = list[cursor++];
-          const success = await startDownload(t, quality);
+          const success = await startDownload(t, dlSpec);
           if (success) {
             ok++;
             setBatch((b) => (b ? { ...b, done: b.done + 1 } : b));
@@ -746,7 +927,7 @@ export default function Home() {
       if (failed.length) {
         setRetryTracks(failed);
         toast.error(
-          `Batch finished — ${ok}/${list.length} arrived. Missing files? Chrome blocked them — use ZIP instead.`
+          `Batch finished — ${ok}/${list.length} arrived.${dlSpec.mode === "video" ? "" : " Missing files? Chrome blocked them — use ZIP instead."}`
         );
       } else {
         setRetryTracks([]);
@@ -850,20 +1031,21 @@ export default function Home() {
       toast.error("Select at least one track");
       return;
     }
-    if (plDelivery === "zip") {
+    // VIDEO playlists: separate MP4/WebM files only (ZIP/folder stay audio tools)
+    if (media === "video" || plDelivery === "separate") {
+      void downloadList(selectedList, spec);
+    } else if (plDelivery === "zip") {
       startZipDownload();
-    } else if (plDelivery === "folder") {
-      void saveToFolder();
     } else {
-      void downloadList(selectedList, bitrate);
+      void saveToFolder();
     }
-  }, [selected, selectedList, bitrate, plDelivery, startZipDownload, saveToFolder, downloadList]);
+  }, [selected, selectedList, media, spec, plDelivery, startZipDownload, saveToFolder, downloadList]);
 
   const retryFailed = useCallback(() => {
     const list = retryTracks.slice();
     setRetryTracks([]);
-    void downloadList(list, bitrate);
-  }, [retryTracks, bitrate, downloadList]);
+    void downloadList(list, spec);
+  }, [retryTracks, spec, downloadList]);
 
   const toggleSel = (id: string) => {
     setSelected((s) => {
@@ -992,7 +1174,8 @@ export default function Home() {
           </h1>
           <p className="mt-4 text-muted-foreground text-sm sm:text-base max-w-2xl mx-auto leading-relaxed">
             Paste a YouTube or Spotify link — clean MP3s up to{" "}
-            <span className="font-semibold text-foreground">320 kbps</span>. Playlists arrive as{" "}
+            <span className="font-semibold text-foreground">320 kbps</span> or real{" "}
+            <span className="font-semibold text-foreground">144p–4K video</span> (MP4/WebM). Playlists arrive as{" "}
             <span className="font-semibold text-foreground">one ZIP</span>.
           </p>
 
@@ -1039,32 +1222,118 @@ export default function Home() {
             </p>
           </div>
 
-          {/* quality selector — Spotify tiers when the source is Spotify */}
-          <div className="mt-5 inline-flex flex-wrap justify-center items-center gap-1 max-w-full rounded-xl border border-border bg-card/60 p-1">
-            {spotifySource && (
-              <span className="px-2 py-1.5 text-[10px] font-bold uppercase tracking-wider text-emerald-500">
-                Spotify
-              </span>
-            )}
-            {(spotifySource
-              ? SPOTIFY_TIERS.map((t) => ({ key: `sp${t.kbps}`, val: t.engine, text: `${t.kbps} kbps · ${t.label}` }))
-              : BITRATES.map((b) => ({ key: `yt${b}`, val: b, text: `${b} kbps` }))
-            ).map((opt) => (
+          {/* mode + quality selector — 🎵 Audio / 🎬 Video toggle, then the
+              format row. Video chips come from /api/formats (the source's REAL
+              formats — nothing shows before the probe lands, so an unavailable
+              resolution/container is never offered). Audio keeps the classic
+              mp3 ladder, enriched with the source's detected bitrates. */}
+          <div className="mt-5 flex flex-col items-center gap-2.5">
+            <div className="inline-flex rounded-xl border border-border bg-card/60 p-1 gap-1">
               <button
-                key={opt.key}
-                onClick={() => setBitrate(opt.val)}
-                className={`px-3 sm:px-4 py-1.5 rounded-lg text-sm font-semibold transition-all ${
-                  bitrate === opt.val
-                    ? spotifySource
-                      ? "bg-emerald-600 text-white shadow shadow-emerald-900/50"
-                      : "brand-bg shadow-sm"
-                    : "text-muted-foreground hover:text-foreground"
+                onClick={() => setMedia("audio")}
+                className={`px-4 sm:px-5 py-2 rounded-lg text-sm font-semibold transition-all flex items-center gap-1.5 ${
+                  media === "audio" ? "brand-bg shadow-sm text-white" : "text-muted-foreground hover:text-foreground"
                 }`}
-                aria-pressed={bitrate === opt.val}
+                aria-pressed={media === "audio"}
               >
-                {opt.text}
+                <Music className="h-4 w-4" /> Audio
               </button>
-            ))}
+              <button
+                onClick={() => setMedia("video")}
+                disabled={spotifySource}
+                title={spotifySource ? "Spotify is audio-only" : "Download as MP4/WebM video"}
+                className={`px-4 sm:px-5 py-2 rounded-lg text-sm font-semibold transition-all flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed ${
+                  media === "video" ? "brand-bg shadow-sm text-white" : "text-muted-foreground hover:text-foreground"
+                }`}
+                aria-pressed={media === "video"}
+              >
+                <Film className="h-4 w-4" /> Video
+              </button>
+            </div>
+
+            {media === "audio" ? (
+              <div className="inline-flex flex-wrap justify-center items-center gap-1 max-w-full rounded-xl border border-border bg-card/60 p-1">
+                {spotifySource && (
+                  <span className="px-2 py-1.5 text-[10px] font-bold uppercase tracking-wider text-emerald-500">
+                    Spotify
+                  </span>
+                )}
+                {audioOptions.map((opt) => (
+                  <button
+                    key={opt.key}
+                    onClick={() => setBitrate(opt.val)}
+                    className={`px-3 sm:px-4 py-1.5 rounded-lg text-sm font-semibold transition-all ${
+                      bitrate === opt.val
+                        ? spotifySource
+                          ? "bg-emerald-600 text-white shadow shadow-emerald-900/50"
+                          : "brand-bg shadow-sm"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                    aria-pressed={bitrate === opt.val}
+                  >
+                    {opt.text}
+                  </button>
+                ))}
+                {!spotifySource && fmt?.bestAudio?.kbps ? (
+                  <span className="px-2 py-1 text-[10px] text-muted-foreground/70 font-medium whitespace-nowrap">
+                    source: {fmt.bestAudio.kbps} kbps {fmt.bestAudio.ext}
+                  </span>
+                ) : null}
+              </div>
+            ) : fmtLoading && !fmt ? (
+              <div className="inline-flex items-center gap-2 rounded-xl border border-border bg-card/60 px-4 py-2.5 text-sm text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" /> Detecting available video formats…
+              </div>
+            ) : fmt?.video?.length ? (
+              <div className="flex flex-col items-center gap-2">
+                <div className="inline-flex flex-wrap justify-center items-center gap-1 max-w-full rounded-xl border border-border bg-card/60 p-1">
+                  {fmt.video.map((v) => (
+                    <button
+                      key={v.height}
+                      onClick={() => setHeight(v.height)}
+                      className={`px-3 sm:px-4 py-1.5 rounded-lg text-sm font-semibold transition-all tabular-nums ${
+                        height === v.height ? "brand-bg shadow-sm" : "text-muted-foreground hover:text-foreground"
+                      }`}
+                      aria-pressed={height === v.height}
+                      title={`${v.height}p${v.fps && v.fps > 30 ? ` · ${v.fps}fps` : ""}${
+                        v.sizeBytes ? ` · ~${fmtBytes(v.sizeBytes)}` : ""
+                      }${v.exts.length ? ` · ${v.exts.join("/")}` : ""}`}
+                    >
+                      {v.height}p
+                    </button>
+                  ))}
+                </div>
+                {fmt.containers?.length > 1 && (
+                  <div className="inline-flex items-center gap-1 rounded-xl border border-border bg-card/60 p-1">
+                    {fmt.containers.map((c) => (
+                      <button
+                        key={c}
+                        onClick={() => setVcontainer(c === "webm" ? "webm" : "mp4")}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold uppercase tracking-wide transition-all ${
+                          vcontainer === c ? "brand-bg shadow-sm text-white" : "text-muted-foreground hover:text-foreground"
+                        }`}
+                        aria-pressed={vcontainer === c}
+                      >
+                        {c}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {(() => {
+                  const v = fmt.video.find((x) => x.height === height);
+                  return v?.sizeBytes ? (
+                    <span className="text-[11px] text-muted-foreground/70">
+                      ~{fmtBytes(v.sizeBytes)} · {height}p {v.exts.join("/")}
+                      {v.fps && v.fps > 30 ? ` · ${v.fps}fps` : ""}
+                    </span>
+                  ) : null;
+                })()}
+              </div>
+            ) : (
+              <div className="rounded-xl border border-amber-300/50 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800/50 px-4 py-2.5 text-sm text-amber-700 dark:text-amber-300">
+                Couldn't detect this source's video formats — Audio downloads still work. Try again in a moment.
+              </div>
+            )}
           </div>
         </section>
 
@@ -1112,10 +1381,10 @@ export default function Home() {
             <TrackCard track={info.track} big />
             <div className="mt-5 flex items-center justify-center gap-3">
               <DownloadButton
-                track={info.track}
-                quality={bitrate}
                 state={dl[info.track.videoId]}
-                onDownload={() => void startDownload(info.track, bitrate)}
+                label={media === "video" ? `${height}p · ${vcontainer.toUpperCase()}` : `${bitrate}kbps MP3`}
+                encText={media === "video" ? "Merging streams…" : "Encoding MP3…"}
+                onDownload={() => void startDownload(info.track, spec)}
               />
             </div>
             {dl[info.track.videoId]?.hint && (
@@ -1141,7 +1410,14 @@ export default function Home() {
                 </div>
               </div>
 
-              {/* delivery mode selector */}
+              {/* delivery mode selector — audio/ZIP tools only; video mode
+                  downloads tracks as separate MP4/WebM files */}
+              {media === "video" ? (
+                <div className="mt-4 rounded-xl border border-border bg-card/60 px-3.5 py-2.5 text-xs text-muted-foreground/80">
+                  <Film className="h-3.5 w-3.5 inline mr-1.5 -mt-0.5" />
+                  Video mode — each selected track downloads as its own {height}p {vcontainer.toUpperCase()} file, one after another.
+                </div>
+              ) : (
               <div className="mt-4">
                 <div className="inline-flex flex-wrap gap-1 rounded-xl border border-border bg-card/70 p-1">
                   {([
@@ -1175,6 +1451,7 @@ export default function Home() {
                       : "One file per track. Chrome will ask “Download multiple files?” — tap ALLOW or files get dropped."}
                 </p>
               </div>
+              )}
 
               <div className="mt-4 flex flex-wrap items-center gap-2.5">
                 <Button
@@ -1190,11 +1467,13 @@ export default function Home() {
                           ? `ZIP ${batch.done}/${batch.total}${batch.failed ? ` · ${batch.failed} failed` : ""}…`
                           : `Sending ${batch.done}/${batch.total}${batch.failed ? ` · ${batch.failed} failed` : ""}…`
                         : "Working…"
-                      : plDelivery === "zip"
-                        ? `Download ZIP · ${selected.size}`
-                        : plDelivery === "folder"
-                          ? `Save ${selected.size} to folder`
-                          : `Download ${selected.size}`}
+                      : media === "video"
+                        ? `Download ${selected.size} · ${height}p ${vcontainer.toUpperCase()}`
+                        : plDelivery === "zip"
+                          ? `Download ZIP · ${selected.size}`
+                          : plDelivery === "folder"
+                            ? `Save ${selected.size} to folder`
+                            : `Download ${selected.size}`}
                   </span>
                 </Button>
                 {zipActive && (
@@ -1258,21 +1537,33 @@ export default function Home() {
                   checked={selected.has(t.videoId)}
                   onToggle={() => toggleSel(t.videoId)}
                   state={dl[t.videoId]}
-                  onDownload={() => void startDownload(t, bitrate)}
+                  onDownload={() => void startDownload(t, spec)}
                   onQuickSave={
-                    plDelivery === "separate"
+                    (media === "video" || plDelivery === "separate")
                       ? () => {
                           const u = new URL("/api/download-file", window.location.origin);
                           u.searchParams.set("v", t.videoId);
-                          u.searchParams.set("b", String(bitrate));
+                          if (media === "video") {
+                            u.searchParams.set("mode", "video");
+                            u.searchParams.set("h", String(height));
+                            u.searchParams.set("c", vcontainer);
+                          } else {
+                            u.searchParams.set("b", String(bitrate));
+                          }
                           u.searchParams.set("t", t.title);
                           u.searchParams.set("a", t.author);
-                          navigateDownload(u.toString(), `${safeName(t.title)} [${bitrate}kbps].mp3`);
+                          navigateDownload(
+                            u.toString(),
+                            media === "video"
+                              ? `${safeName(t.title)} [${height}p].${vcontainer}`
+                              : `${safeName(t.title)} [${bitrate}kbps].mp3`
+                          );
                           setDl((s) => ({ ...s, [t.videoId]: { status: "sent", delivered: true } }));
                         }
                       : undefined
                   }
-                  quality={bitrate}
+                  label={media === "video" ? `${height}p` : `${bitrate}k`}
+                  encText={media === "video" ? "merging…" : "encoding…"}
                 />
               ))}
             </div>
@@ -1290,7 +1581,7 @@ export default function Home() {
             {[
               { n: "01", t: "Copy the link", d: "Tap Share → Copy in YouTube or Spotify.", icon: Link2 },
               { n: "02", t: "Paste it above", d: "The track or playlist appears instantly.", icon: ClipboardPaste },
-              { n: "03", t: "Pick quality, save", d: "128–320 kbps. Playlists arrive as one ZIP.", icon: Download },
+              { n: "03", t: "Pick Audio or Video", d: "MP3 up to 320 kbps, or video up to the source's best resolution. Playlists arrive as one ZIP.", icon: Download },
             ].map((s) => (
               <div key={s.n} className="rounded-2xl border border-border/80 bg-card/40 p-5 sm:p-7">
                 <div className="flex items-center justify-between">
@@ -1312,7 +1603,7 @@ export default function Home() {
           <div className="mt-8 mx-auto max-w-3xl space-y-2.5">
             {[
               { q: "Which links work?", a: "YouTube videos, Shorts, playlists and Spotify links — Spotify songs are auto-matched on YouTube." },
-              { q: "Audio only, or video too?", a: "MP3 only — 128, 192, 256 or 320 kbps, with tags and cover art." },
+              { q: "Audio only, or video too?", a: "Both. Audio: MP3 at 64–320 kbps with tags and cover art. Video: MP4/WebM at every resolution the source actually offers (144p up to 4K) — options are detected live per video, so you only ever see real formats." },
               { q: "Where do my downloads go?", a: "Singles land in your browser's downloads; playlists arrive as one ZIP." },
               { q: "Is it free?", a: "Yes — free, no account, no ads." },
             ].map((f) => (
@@ -1393,12 +1684,14 @@ function TrackCard({ track, big }: { track: Track; big?: boolean }) {
 }
 
 function DownloadButton({
-  quality,
+  label,
+  encText = "Encoding MP3…",
   state,
   onDownload,
 }: {
-  track: Track;
-  quality: number;
+  label: string;
+  /** the in-flight tail text — video merges streams, audio encodes MP3 */
+  encText?: string;
   state?: DlState;
   onDownload: () => void;
 }) {
@@ -1416,7 +1709,7 @@ function DownloadButton({
           ? state?.status === "queued"
             ? "Queued…"
             : state?.enc
-              ? "Encoding MP3…"
+              ? encText
               : state?.pct != null && state.pct < 100
                 ? `Downloading ${Math.round(state.pct)}%`
                 : "Downloading…"
@@ -1425,8 +1718,8 @@ function DownloadButton({
             : state?.status === "done"
               ? "Downloaded"
               : state?.status === "error"
-                ? "Retry · " + quality + "kbps"
-                : `Download MP3 · ${quality}kbps`}
+                ? `Retry · ${label}`
+                : `Download ${label}`}
       </span>
     </Button>
   );
@@ -1440,7 +1733,8 @@ function TrackRow({
   state,
   onDownload,
   onQuickSave,
-  quality,
+  label,
+  encText = "encoding…",
 }: {
   index: number;
   track: Track;
@@ -1449,7 +1743,9 @@ function TrackRow({
   state?: DlState;
   onDownload: () => void;
   onQuickSave?: () => void;
-  quality: number;
+  /** the quality chip on the row button — `320k` (audio) or `720p` (video) */
+  label: string;
+  encText?: string;
 }) {
   const queued = state?.status === "queued";
   const busy = state?.status === "downloading" || queued;
@@ -1497,7 +1793,7 @@ function TrackRow({
           {state.queuePos != null ? (
             <span className="animate-pulse">⏳ queue #{state.queuePos}</span>
           ) : state.enc ? (
-            <span className="text-muted-foreground/90">🎧 encoding…</span>
+            <span className="text-muted-foreground/90">🎧 {encText}</span>
           ) : state.pct != null ? (
             <>
               <span className="brand-text font-semibold">{Math.round(state.pct)}%</span>
@@ -1538,7 +1834,7 @@ function TrackRow({
           className="h-8 px-2.5 sm:px-3 brand-bg"
         >
           <Download className="h-3.5 w-3.5" />
-          <span className="ml-1 text-xs font-semibold">{quality}k</span>
+          <span className="ml-1 text-xs font-semibold">{label}</span>
         </Button>
       ) : (
         <Button
@@ -1556,7 +1852,7 @@ function TrackRow({
         >
           {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : done || sent ? <Download className="h-3.5 w-3.5" /> : err ? <RotateCcw className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
           <span className="ml-1 text-xs font-semibold">
-            {busy ? "…" : done || sent ? <span className="hidden sm:inline">Again</span> : err ? <span>Retry</span> : <><span className="hidden sm:inline">MP3 </span>{quality}k</>}
+            {busy ? "…" : done || sent ? <span className="hidden sm:inline">Again</span> : err ? <span>Retry</span> : <>{label}</>}
           </span>
         </Button>
       )}

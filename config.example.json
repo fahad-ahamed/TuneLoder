@@ -1,0 +1,14 @@
+{
+  "settings": {
+    "maxConcurrency": 2,
+    "botParallel": 2,
+    "queueCap": 8,
+    "proxyUrl": "socks5://127.0.0.1:40000",
+    "runGapMs": 250,
+    "autoPrefetchPlaylist": true,
+    "delivery": "blob",
+    "playlistDelivery": "zip",
+    "auth": { "note": "admin auth — configure via the admin panel; values are secret" },
+    "branding": { "note": "branding overrides (name, colours) — optional" }
+  }
+}

@@ -238,6 +238,167 @@ ok("fetchTrack gives up honestly after 4 busy refusals", async () => {
   assert.equal(fetchCalls, 4, `fetchCalls=${fetchCalls} (gave up after the 4th)`);
 });
 
+
+ok("video flow: 🎬 tap → real resolutions → vh tap → sendVideo (≤45MB)", async () => {
+  const engineDir = fs.mkdtempSync(path.join(os.tmpdir(), "tlvid-"));
+  const mp4 = path.join(engineDir, "aJOTLh0FxfE-v360.mp4");
+  fs.writeFileSync(mp4, Buffer.alloc(4096, 9));
+
+  let fetchBody = null;
+  let videoSends = 0;
+  let audioSends = 0;
+  let formatsCalls = 0;
+  const deps = {
+    log: () => {},
+    removeFile: () => {},
+    api: async (route, body) => {
+      if (route === "/api/internal-config") return { ok: true, data: { botParallel: 2, branding: { name: "TestBrand" } } };
+      if (route === "/api/info") {
+        return { ok: true, data: { type: "video", track: { videoId: "aJOTLh0FxfE", title: "Video Test Clip", author: "Tester" } } };
+      }
+      if (route === "/api/formats") {
+        formatsCalls++;
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            videoId: "aJOTLh0FxfE",
+            audioKbps: [128],
+            video: [{ height: 720, exts: ["mp4", "webm"] }, { height: 360, exts: ["mp4"] }],
+            containers: ["mp4", "webm"],
+          },
+        };
+      }
+      if (route.startsWith("/api/progress")) return { ok: false };
+      if (route === "/api/fetch-audio") {
+        fetchBody = body;
+        return { ok: true, data: { path: mp4, filename: "Video Test Clip [360p].mp4", size: 4096, mode: "video", height: 360, container: "mp4", cached: false } };
+      }
+      return { ok: false };
+    },
+    tgCall: async (method) => {
+      if (method === "sendMessage") return { ok: true, result: { message_id: 700 } };
+      if (method === "sendVideo") { videoSends++; return { ok: true, result: { message_id: 701 } }; }
+      if (method === "sendAudio") { audioSends++; return { ok: true, result: { message_id: 702 } }; }
+      return { ok: true, result: { message_id: 703 } };
+    },
+  };
+  const bot = tgbot.createBot(deps);
+  const chat = 4244;
+  await bot.handleText(chat, "https://youtu.be/aJOTLh0FxfE"); // → audio keyboard + bg probe
+  await bot.handleCallback(chat, "media:video", 700, "cb1");  // → video keyboard (fetches formats)
+  await bot.handleCallback(chat, "vh:360", 700, "cb2");       // → enqueue video job 360p
+
+  const t0 = Date.now();
+  while (videoSends === 0 && Date.now() - t0 < 10_000) await new Promise((r) => setTimeout(r, 150));
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(formatsCalls >= 1, true, "format probe was called");
+  assert.equal(fetchBody?.mode, "video", `fetch-audio body mode=${fetchBody?.mode}`);
+  assert.equal(fetchBody?.height, 360, `fetch-audio height=${fetchBody?.height}`);
+  assert.equal(fetchBody?.container, "mp4", `fetch-audio container=${fetchBody?.container}`);
+  assert.equal(videoSends, 1, `videoSends=${videoSends}`);
+  assert.equal(audioSends, 0, "a video job must NOT go out as audio");
+});
+
+ok("manual video mode: link downloads instantly at the saved height", async () => {
+  const engineDir = fs.mkdtempSync(path.join(os.tmpdir(), "tlvid2-"));
+  const mp4 = path.join(engineDir, "dQw4w9WgXcQ-v720w.webm");
+  fs.writeFileSync(mp4, Buffer.alloc(2048, 5));
+
+  let fetchBody = null;
+  let videoSends = 0;
+  const deps = {
+    log: () => {},
+    removeFile: () => {},
+    api: async (route, body) => {
+      if (route === "/api/internal-config") return { ok: true, data: { botParallel: 2, branding: { name: "TestBrand" } } };
+      if (route === "/api/info") return { ok: true, data: { type: "video", track: { videoId: "dQw4w9WgXcQ", title: "Manual Video Song", author: "Tester" } } };
+      if (route === "/api/formats") return { ok: true, data: { ok: true, videoId: "dQw4w9WgXcQ", video: [{ height: 1080, exts: ["webm"] }, { height: 720, exts: ["webm"] }], containers: ["webm"] } };
+      if (route.startsWith("/api/progress")) return { ok: false };
+      if (route === "/api/fetch-audio") {
+        fetchBody = body;
+        return { ok: true, data: { path: mp4, filename: "Manual Video Song [720p].webm", size: 2048, mode: "video", height: 720, container: "webm", cached: false } };
+      }
+      return { ok: false };
+    },
+    tgCall: async (method) => {
+      if (method === "sendMessage") return { ok: true, result: { message_id: 800 } };
+      if (method === "sendVideo") { videoSends++; return { ok: true, result: { message_id: 801 } }; }
+      return { ok: true, result: { message_id: 802 } };
+    },
+  };
+  const bot = tgbot.createBot(deps);
+  const chat = 4245;
+  await bot.handleCallback(chat, "mode", 800, "cbm");    // auto → manual
+  await bot.handleCallback(chat, "media:video", 800, "cbv"); // audio → video (720p default)
+  await bot.handleCallback(chat, "vc:webm", 800, "cbc"); // webm container
+  await bot.handleText(chat, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+  const t0 = Date.now();
+  while (videoSends === 0 && Date.now() - t0 < 10_000) await new Promise((r) => setTimeout(r, 150));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(fetchBody?.mode, "video", `mode=${fetchBody?.mode}`);
+  assert.equal(fetchBody?.height, 720, `height=${fetchBody?.height}`);
+  assert.equal(fetchBody?.container, "webm", `container=${fetchBody?.container}`);
+  assert.equal(videoSends, 1, `videoSends=${videoSends}`);
+});
+
+ok("video queue rows survive restart (persist + revive keep h/c)", async () => {
+  // the two flow tests above ran video jobs — their chat state files must
+  // contain video-shaped rows, and reviveQueue must accept them
+  const st = JSON.parse(fs.readFileSync(process.env.TG_STATE_FILE, "utf8"));
+  const rows = [...(st["4244"]?.queue ?? []), ...(st["4244"]?.active ?? []), ...(st["4245"]?.queue ?? []), ...(st["4245"]?.active ?? [])];
+  assert.equal(rows.some((r) => r?.h === 360 && !r?.c?.includes?.("x") === true || r?.h === 360), true, `video row for 360p persisted: ${JSON.stringify(rows)}`);
+  assert.equal(rows.some((r) => r?.h === 720 && r?.c === "webm"), true, `webm 720p row persisted: ${JSON.stringify(rows)}`);
+});
+
+
+ok("/mode panel: 🎵 Audio / 🎬 Video selection persists and drives downloads", async () => {
+  const engineDir = fs.mkdtempSync(path.join(os.tmpdir(), "tlmode-"));
+  const mp4 = path.join(engineDir, "kJQP7kiw5Fk-v720.mp4");
+  fs.writeFileSync(mp4, Buffer.alloc(1024, 3));
+
+  let fetchBody = null;
+  let videoSends = 0;
+  let edits = [];
+  const deps = {
+    log: () => {},
+    removeFile: () => {},
+    api: async (route, body) => {
+      if (route === "/api/internal-config") return { ok: true, data: { botParallel: 2, branding: { name: "TestBrand" } } };
+      if (route === "/api/info") return { ok: true, data: { type: "video", track: { videoId: "kJQP7kiw5Fk", title: "Mode Panel Song", author: "Tester" } } };
+      if (route === "/api/formats") return { ok: true, data: { ok: true, videoId: "kJQP7kiw5Fk", video: [{ height: 720, exts: ["mp4"] }], containers: ["mp4"] } };
+      if (route.startsWith("/api/progress")) return { ok: false };
+      if (route === "/api/prefetch") return { ok: true, data: { status: "started" } };
+      if (route === "/api/fetch-audio") {
+        fetchBody = body;
+        return { ok: true, data: { path: mp4, filename: "Mode Panel Song [720p].mp4", size: 1024, mode: "video", height: 720, container: "mp4", cached: false } };
+      }
+      return { ok: false };
+    },
+    tgCall: async (method, params) => {
+      if (method === "sendMessage") return { ok: true, result: { message_id: 900 } };
+      if (method === "editMessageText") { edits.push(String(params?.text ?? "")); return { ok: true, result: { message_id: 901 } }; }
+      if (method === "sendVideo") { videoSends++; return { ok: true, result: { message_id: 902 } }; }
+      return { ok: true, result: { message_id: 903 } };
+    },
+  };
+  const bot = tgbot.createBot(deps);
+  const chat = 4246;
+  await bot.handleCallback(chat, "mode", 900, "cb1");     // auto → manual, panel redraws
+  await bot.handleCallback(chat, "mm:video", 900, "cb2"); // media: audio → video in the panel
+  const st = JSON.parse(fs.readFileSync(process.env.TG_STATE_FILE, "utf8"));
+  assert.equal(st[String(chat)]?.media, "video", `persisted media=${st[String(chat)]?.media}`);
+  assert.equal(edits.some((t) => t.includes("🎬 Video (720p)")), true, "mode panel mentions the video choice");
+  await bot.handleText(chat, "https://www.youtube.com/watch?v=kJQP7kiw5Fk");
+  const t0 = Date.now();
+  while (videoSends === 0 && Date.now() - t0 < 10_000) await new Promise((r) => setTimeout(r, 150));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(fetchBody?.mode, "video", `fetch mode=${fetchBody?.mode}`);
+  assert.equal(fetchBody?.height, 720, `fetch height=${fetchBody?.height}`);
+  assert.equal(videoSends, 1, `videoSends=${videoSends}`);
+})
+
 /* ---------------- wrap up ---------------- */
 mockTg.close();
 console.log(`\n=== BOT MOCK RESULT v3: ${pass} passed, ${fail} failed ===`);

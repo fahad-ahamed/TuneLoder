@@ -1,9 +1,50 @@
-# TuneLoad — YouTube to MP3 Downloader
+# TuneLoad — YouTube Audio + Video Downloader
 
 Fast, clean YouTube → MP3 converter with **full playlist support**, **multi-cookie
 auto-switch**, **Telegram bot downloads** (button-driven, zero typing), an
 **admin control room** and **server auto-clean**, built like the popular
 "ytdown.to"-style server-side downloaders.
+
+## What's new (2026-12-10, late) — throttle-war resilience + audio passthrough + big-file UX
+
+Measured on the box, then fixed around it:
+
+- **Egress-flip retry (`ytdlp-eflip`)**: YouTube's bot-check is *video-specific and
+  time-varying* — the same track can pass through WARP at 17:07 and bot-check from every
+  player client an hour later (and the reverse). In retry rounds 2–3 the engine now makes
+  one flipped-egress attempt (direct instead of the WARP proxy) carrying the sticky cookie
+  set + android/ios clients, rescuing asymmetric flagging that the minute-scale TunnelWatch
+  rotation can't see. TunnelWatch itself (egress health probing, WARP identity rotation,
+  direct fallback) stays as the slow layer; this is the per-download fast layer.
+- **Faster, more honest probe failures**: the `/api/formats` probe gained the android/ios
+  rungs the engine already had (strict/VEVO videos used to 502 on the website while the
+  engine could still download them). A fully-flagged probe now fails in ~10 s with an
+  honest error instead of hanging 45–75 s.
+- **Audio passthrough — no more fake upscaling, no more needless encode**: when the chosen
+  bitrate covers the source's real audio bitrate (probe cache), the engine serves the
+  ORIGINAL m4a stream untouched (`-320s.m4a`, filename `… [source].m4a`, `audio/mp4`).
+  No ExtractAudio postprocessor: the 15.3 s/10-min MP3 re-encode disappears (measured:
+  encode 15.3 s vs stream-copy 0.21 s — 70×) and a "320" chip on a 130 kbps source now
+  delivers real 130 kbps instead of padded silence. Below the source bitrate it still
+  re-encodes MP3 exactly as before. Cache prefix `-s` keeps passthrough and encoded files
+  separate.
+- **Big-file one-tap full download**: Telegram Bot API caps one upload at 50 MB, so >45 MB
+  files arrive as ≤45 MB parts. After the parts, the bot now sends a
+  "🌐 একবারে পুরো ফাইল" link to the website with `/?url=…` — the site auto-opens and
+  analyzes that link (zero typing), the engine cache still holds the file, so the user
+  grabs ONE full file with no size cap. The bot also labels source-delivery captions
+  honestly ("source m4a").
+- **`tunnel/` ops files refreshed**: `tunnelwatch.py` (current logic), systemd units
+  incl. `bgutil-pot.service` (PO-token provider), the `yt-dlp` wrapper script and the
+  root yt-dlp config it relies on — all versioned for reproducible setup.
+
+## What's new (2026-12-10) — 🎬 Video downloads
+
+- **Audio + Video unified**: one engine now serves MP3 (existing, unchanged) AND video — every option the source actually offers, detected live per video via the new shared `/api/formats` probe (yt-dlp -J through the same cookie/egress chain as downloads). Nothing is hardcoded: only heights that exist (144p–2160p) and containers that exist (MP4/WebM) become selectable chips on the website and buttons in the Telegram bot.
+- **Video pipeline**: `bv*+ba` selector with container-aware fallbacks → ffmpeg merge (A/V sync, complete playable files) → same cache/gate/breaker/cancel/auto-clean as audio. Cache eviction now counts mp4/webm/mkv too.
+- **Website**: Audio/Video mode toggle; Video mode shows resolution + container chips from the real probe (~size hints); playlist video = separate files (ZIP stays audio-only).
+- **Telegram bot**: 🎬 Video quality button on every link keyboard → inline keyboard with the video's real resolutions + MP4/WebM choice; ≤45MB sent as video (streamable), larger split into ≤45MB playable parts via ffmpeg stream-copy; manual mode downloads instantly at the saved media+quality; queue rows persist across restarts with their height/container.
+- New endpoints: `POST /api/formats`; `mode/height/container` accepted by /api/download, /api/download-file, /api/fetch-audio, /api/prefetch, /api/cancel; /api/progress accepts video keys (`id:v720`, `id:v720w`).
 
 ## What's new (2026-12-07)
 
@@ -158,7 +199,8 @@ paste link → /api/info     (oEmbed + RSS + innertube "next" panel → full tra
 | `POST/GET/DELETE /api/admin/auth` | Admin login / session / password change |
 | `GET/POST/DELETE /api/cookies` | Cookie-set management (admin-gated) |
 | `GET/POST/DELETE /api/telegram` | Bot lifecycle (admin-gated) |
-| `POST /api/fetch-audio` | Internal: bot fetches MP3 by path |
+| `POST /api/fetch-audio` | Internal: bot fetches MP3 (or merged video) by path |
+| `POST /api/formats` | Dynamic audio+video format probe (website chips + bot keyboards) |
 
 ## Deployment (AWS EC2 Ubuntu / any VPS)
 

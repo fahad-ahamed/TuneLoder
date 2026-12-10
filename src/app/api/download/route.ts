@@ -1,16 +1,30 @@
 import { NextRequest } from "next/server";
 import fs from "fs";
 import { Readable } from "stream";
-import { resolveAudio, cookiesEnabled, AUDIO_CACHE_DIR } from "@/lib/ytd/providers";
-import { updateJob, jobKey } from "@/lib/ytd/jobs";
+import { resolveAudio, resolveVideo, cookiesEnabled, AUDIO_CACHE_DIR, VIDEO_HEIGHTS, mediaKey, type VideoContainer } from "@/lib/ytd/providers";
+import { updateJob } from "@/lib/ytd/jobs";
 import { startSweeper, scheduleRemoval } from "@/lib/ytd/cleanup";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 // no maxDuration — self-hosted VPS has no execution-time limit
 
-const ALLOWED_BITRATES = [320, 256, 192, 128, 96, 64];
 const AUTO_CLEAN_GRACE_MS = 60_000; // server copy deleted ~60s after the download completes
+
+/** audio: mp3 transcode target — the classic ladder plus the dynamic tiers the
+ *  format probe can add (any sane mp3 bitrate 32–320 works: it's a re-encode) */
+function validBitrate(n: unknown): number | null {
+  const v = Number(n);
+  return Number.isFinite(v) && Number.isInteger(v) && v >= 32 && v <= 320 ? v : null;
+}
+/** video: only ladder heights; the engine falls back DOWN the ladder (≤H) */
+function validHeight(n: unknown): number | null {
+  const v = Number(n);
+  return (VIDEO_HEIGHTS as readonly number[]).includes(v) ? v : null;
+}
+function validContainer(c: unknown): VideoContainer {
+  return c === "webm" ? "webm" : "mp4";
+}
 
 function safeName(s: string, fallback: string): string {
   const clean = s
@@ -27,6 +41,9 @@ export async function POST(req: NextRequest) {
   let body: {
     videoId?: string;
     bitrate?: number;
+    mode?: string;
+    height?: number;
+    container?: string;
     title?: string;
     author?: string;
   };
@@ -40,20 +57,30 @@ export async function POST(req: NextRequest) {
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
     return new Response(JSON.stringify({ error: "Missing or invalid videoId" }), { status: 400, headers: { "Content-Type": "application/json" } });
   }
-  const bitrate = ALLOWED_BITRATES.includes(Number(body.bitrate)) ? Number(body.bitrate) : 320;
+  const mode = body.mode === "video" ? "video" : "audio";
   const title = (body.title ?? "").slice(0, 200) || `YouTube ${videoId}`;
   const author = (body.author ?? "").slice(0, 200) || "Unknown";
 
   startSweeper();
 
-  // 1) resolve an audio source via the provider chain (cookie sets auto-switch)
-  const resolved = await resolveAudio(videoId, bitrate);
+  // resolve through the SHARED provider chain (cookie sets auto-switch, gate,
+  // breaker, cache) — the spec is the only audio/video difference
+  const h = mode === "video" ? (validHeight(body.height) ?? 720) : 0;
+  const br = validBitrate(body.bitrate) ?? 320;
+  const ct = validContainer(body.container);
+  const resolved =
+    mode === "video"
+      ? await resolveVideo(videoId, h, ct)
+      : await resolveAudio(videoId, br);
+  const key = mode === "video"
+    ? mediaKey(videoId, { kind: "video", height: h, container: ct })
+    : mediaKey(videoId, { kind: "audio", bitrate: br });
 
   // LOAD-SHEDDING: the engine queue is at cap — answer NOW with an honest 503
   // so the browser can show "server busy" and auto-retry, instead of holding
   // this request open forever (that pile-up is what took the whole box down).
   if (resolved.kind === "busy") {
-    updateJob(jobKey(videoId, bitrate), { phase: "error", kind: "busy" });
+    updateJob(key, { phase: "error", kind: "busy" });
     return new Response(
       JSON.stringify({ busy: true, error: "Server busy", hint: "সার্ভার ব্যস্ত — কিউ ভরা আছে। কয়েক সেকেন্ড পরে আবার চেষ্টা করুন।" }),
       { status: 503, headers: { "Content-Type": "application/json", "Retry-After": "15" } }
@@ -106,34 +133,38 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // 2) produce final mp3 — the engine always lands an on-disk file now
+  // 2) produce the final file — the engine always lands an on-disk file now
   //    (cache or yt-dlp output); stream it straight from disk
-  let mp3File: string | null = null;
-  let isCached = resolved.cached === true;
+  let outFile: string | null = null;
   try {
-    mp3File = resolved.localFile ?? null;
-    if (!mp3File || !fs.existsSync(mp3File)) throw new Error("no output produced");
+    outFile = resolved.localFile ?? null;
+    if (!outFile || !fs.existsSync(outFile)) throw new Error("no output produced");
 
-    const size = fs.statSync(mp3File).size;
-    const fileName = `${safeName(`${title}`, "youtube-audio")} [${bitrate}kbps].mp3`;
+    const size = fs.statSync(outFile).size;
+    const ext = (outFile.match(/\.([a-z0-9]+)$/i)?.[1] ?? (mode === "video" ? "mp4" : "mp3")).toLowerCase();
+    const fileName =
+      mode === "video"
+        ? `${safeName(title, "youtube-video")} [${h}p].${ext}`
+        : `${safeName(`${title}`, "youtube-audio")} [${br}kbps].mp3`;
+    const contentType = ext === "webm" ? "video/webm" : ext === "mkv" ? "video/x-matroska" : mode === "video" ? "video/mp4" : "audio/mpeg";
 
     // stream from disk (memory-safe for big files)
-    const nodeStream = fs.createReadStream(mp3File);
+    const nodeStream = fs.createReadStream(outFile);
     const webStream = Readable.toWeb(nodeStream) as ReadableStream;
 
     // honesty marker: when the response body has been fully streamed the job
     // is flagged delivered → the UI shows "Sent to your browser ✓" (a served
     // stream can still be lost in the browser's download manager)
     nodeStream.on("close", () => {
-      updateJob(jobKey(videoId, bitrate), { delivered: true });
+      updateJob(key, { delivered: true });
     });
 
     // AUTO-CLEAN: temp/converted copies are deleted shortly after serving.
     // The engine cache copy (data/audio) is NOT — the sweeper's cache TTL
     // (180 min default, AUDIO_CACHE_TTL_MIN env) owns it, so repeat downloads
     // still land on the cache.
-    const isCacheCopy = mp3File.startsWith(AUDIO_CACHE_DIR);
-    const cleanupFile = mp3File; // narrowed const for the stream callbacks
+    const isCacheCopy = outFile.startsWith(AUDIO_CACHE_DIR);
+    const cleanupFile = outFile; // narrowed const for the stream callbacks
     const cleanup = (ms: number) => {
       if (!isCacheCopy) scheduleRemoval(cleanupFile, ms);
     };
@@ -142,16 +173,17 @@ export async function POST(req: NextRequest) {
 
     return new Response(webStream, {
       headers: {
-        "Content-Type": "audio/mpeg",
+        "Content-Type": contentType,
         "Content-Length": String(size),
         "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`,
         "Cache-Control": "no-store",
         "X-Provider": resolved.provider,
-        "X-Cache": isCached ? "hit" : "miss",
+        "X-Cache": resolved.cached === true ? "hit" : "miss",
+        "X-Media": mode,
       },
     });
   } catch (e) {
-    if (mp3File) scheduleRemoval(mp3File!, 5_000);
+    if (outFile) scheduleRemoval(outFile!, 5_000);
     return new Response(
       JSON.stringify({ error: `Conversion failed: ${(e as Error).message}`, logs: resolved.logs.slice(-6) }),
       { status: 422, headers: { "Content-Type": "application/json" } }

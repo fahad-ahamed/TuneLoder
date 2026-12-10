@@ -46,6 +46,7 @@ import fs from "fs";
 import path from "path";
 import { updateJob, parseDownloadLine, jobKey } from "./jobs";
 import { getSettings, effectiveMaxConcurrency } from "./settings";
+import { cachedFormatInfo } from "./formats";
 
 // Next standalone server.js chdir()s into .next/standalone — resolve the real
 // app dir from TL_APP_DIR (exported by start.sh) so data/ survives redeploys
@@ -70,6 +71,56 @@ export { JS_RUNTIME };
 
 export function engineBinaries() {
   return { ytdlp: YTDLP_BIN, ffmpeg: FFMPEG_BIN };
+}
+
+/* ------------------------------------------------------------------ */
+/* media specs — one engine, two kinds of output                        */
+/*   audio: yt-dlp → bestaudio → ffmpeg mp3 transcode (existing path)   */
+/*   video: yt-dlp → bestvideo+bestaudio → ffmpeg merge (new path)      */
+/* Everything downstream (gate, cookie chain, breaker, cancel, cache,   */
+/* jobs) is shared — the spec only changes the yt-dlp selector and the  */
+/* on-disk cache naming.                                                */
+/* ------------------------------------------------------------------ */
+
+export const VIDEO_HEIGHTS = [144, 240, 360, 480, 720, 1080, 1440, 2160] as const;
+export type VideoContainer = "mp4" | "webm";
+export type MediaSpec =
+  | { kind: "audio"; bitrate: number; /** true → serve the original m4a, no re-encode */ passThrough?: boolean }
+  | { kind: "video"; height: number; container: VideoContainer };
+
+export function videoJobKey(videoId: string, height: number, container: VideoContainer): string {
+  return `${videoId}:v${height}${container === "webm" ? "w" : ""}`;
+}
+
+export function mediaKey(videoId: string, spec: MediaSpec): string {
+  return spec.kind === "audio" ? jobKey(videoId, spec.bitrate) : videoJobKey(videoId, spec.height, spec.container);
+}
+
+/** cache-name prefix for a spec (audio `${id}-${br}[s].`, video `${id}-v{h}[w].`).
+ *  The `s` suffix keeps passthrough m4a files under their own prefix so they
+ *  can never collide with a same-bitrate encoded mp3 (or a pre-passthrough
+ *  fake-upscale one) in the prefix-globbing cache lookup. */
+function mediaCachePrefix(videoId: string, spec: MediaSpec): string {
+  return spec.kind === "audio"
+    ? `${videoId}-${spec.bitrate}${spec.passThrough ? "s" : ""}`
+    : `${videoId}-v${spec.height}${spec.container === "webm" ? "w" : ""}`;
+}
+
+/** resolved on-disk file for a spec — null when not (yet) in the cache.
+ *  Prefix-globs so a video merged into an unexpected container (yt-dlp falls
+ *  back to mkv for codecs mp4 can't hold) still resolves honestly. */
+function findMediaFile(videoId: string, spec: MediaSpec): string | null {
+  const prefix = `${mediaCachePrefix(videoId, spec)}.`;
+  try {
+    for (const f of fs.readdirSync(AUDIO_CACHE_DIR)) {
+      if (!f.startsWith(prefix)) continue;
+      if (f.endsWith(".part") || f.endsWith(".ytdl") || f.includes(".temp.")) continue;
+      if (/\.f\d+\./.test(f)) continue; // yt-dlp intermediate (video-only / audio-only fragment)
+      const p = path.join(AUDIO_CACHE_DIR, f);
+      try { if (fs.statSync(p).size > 0) return p; } catch { /* raced away */ }
+    }
+  } catch { /* cache dir missing */ }
+  return null;
 }
 
 /**
@@ -432,8 +483,10 @@ function cancelledSet(): Set<string> {
   return gCancelled.__tlCancelled ?? (gCancelled.__tlCancelled = new Set<string>());
 }
 
-export function cancelJob(videoId: string, bitrate: number): boolean {
-  const key = jobKey(videoId, bitrate);
+/** cancel an engine job — legacy (videoId, bitrate) = audio; a bare job key
+ *  string cancels ANY job (video keys look like `id:v720` / `id:v720w`) */
+export function cancelJob(videoIdOrKey: string, bitrate?: number): boolean {
+  const key = bitrate != null ? jobKey(videoIdOrKey, bitrate) : videoIdOrKey;
   cancelledSet().add(key);
   updateJob(key, { phase: "cancelled" });
   wakeKey(key); // any wait (gate / breaker / backoff / cooldown) stops immediately
@@ -483,28 +536,78 @@ function waitOrCancel(key: string, ms: number): Promise<boolean> {
 /* yt-dlp runner → final mp3 on disk                                   */
 /* ------------------------------------------------------------------ */
 
+/** yt-dlp selector + post-processing args per media kind. The AUDIO strings
+ *  are byte-identical to the pre-video engine — audio behavior is untouched. */
+function ytDlpFormatArgs(spec: MediaSpec): string[] {
+  if (spec.kind === "audio") {
+    if (spec.passThrough) {
+      // PASSTHROUGH: the chosen bitrate covers the source's real one — serve
+      // the ORIGINAL m4a stream untouched. No ExtractAudio postprocessor:
+      // zero re-encode (the 15s/10min MP3 encode disappears) and no fake
+      // 320-from-130 upscale. Thumbnail + metadata still embed.
+      return [
+        "-f", "bestaudio[ext=m4a]/bestaudio[ext=mp4]/best",
+        "--embed-thumbnail",
+        "--convert-thumbnails", "jpg",
+        "--add-metadata",
+      ];
+    }
+    return [
+      "-f", "bestaudio[ext=m4a]/bestaudio/best",
+      "-x", "--audio-format", "mp3", "--audio-quality", `${spec.bitrate}K`,
+      "--embed-thumbnail",
+      "--convert-thumbnails", "jpg",
+      "--add-metadata",
+    ];
+  }
+  // VIDEO: prefer the requested container's natural codecs; fall back down the
+  // ladder (container-native pair → any merge → single progressive file) so a
+  // height whose webm-only 4K variant lacks h264 still delivers a playable
+  // file. yt-dlp + ffmpeg do the actual merge (A/V sync is theirs).
+  if (spec.container === "mp4") {
+    return [
+      "-f",
+      `bv*[height<=${spec.height}][ext=mp4]+ba[ext=m4a]/` +
+        `b[height<=${spec.height}][ext=mp4]/` +
+        `bv*[height<=${spec.height}]+ba/b[height<=${spec.height}]`,
+      "--merge-output-format", "mp4",
+      "--add-metadata",
+    ];
+  }
+  return [
+    "-f",
+    `bv*[height<=${spec.height}]+ba[acodec^=opus]/` +
+      `bv*[height<=${spec.height}]+ba/b[height<=${spec.height}]`,
+    "--merge-output-format", "webm",
+    "--add-metadata",
+  ];
+}
+
 function runYtDlp(
   videoId: string,
-  bitrate: number,
+  spec: MediaSpec,
   cookieFile: string | null,
   onLog: (line: string) => void,
   altClient = false,
-  cookieAlt = false
+  cookieAlt = false,
+  /** one-shot egress override for the flip attempt: null = direct (no proxy);
+   *  undefined = use the configured proxyUrl as usual */
+  proxyOverride?: string | null
 ): Promise<string> {
-  const key = jobKey(videoId, bitrate);
+  const key = mediaKey(videoId, spec);
   // NOTE: never clearCancelled() here — a cancel that landed while the job sat
   // in the gate/backoff queue must stay honoured (the old code wiped the flag
   // at the start of every fresh attempt, so a queued-then-cancelled job ran to
-  // completion anyway). resolveAudioInner (fresh user intent) owns the clear.
+  // completion anyway). resolveMediaInner (fresh user intent) owns the clear.
 
   return new Promise<string>((resolve, reject) => {
     if (isCancelled(key)) {
-      cleanStrays(videoId, bitrate);
+      cleanStrays(videoId, spec);
       return reject(new Error("Cancelled"));
     }
     fs.mkdirSync(AUDIO_CACHE_DIR, { recursive: true });
 
-    const outTemplate = path.join(AUDIO_CACHE_DIR, `${videoId}-${bitrate}.%(ext)s`);
+    const outTemplate = path.join(AUDIO_CACHE_DIR, `${mediaCachePrefix(videoId, spec)}.%(ext)s`);
     const args = [
       ...(cookieFile ? ["--cookies", cookieFile] : []),
       "--js-runtimes", JS_RUNTIME, // solve YouTube n-challenges (formats disappear without it)
@@ -523,7 +626,13 @@ function runYtDlp(
       // flags this server's IP so hard that even cookie sessions get empty
       // formats (every player client 403s). Read fresh per run: saving in the
       // admin panel applies to the very next download, no restart
-      ...(getSettings().proxyUrl ? ["--proxy", getSettings().proxyUrl] : []),
+      ...(proxyOverride !== undefined
+        ? proxyOverride
+          ? ["--proxy", proxyOverride]
+          : []
+        : getSettings().proxyUrl
+          ? ["--proxy", getSettings().proxyUrl]
+          : []),
       "--force-ipv4",
       "--no-warnings",
       "--no-playlist",
@@ -538,11 +647,7 @@ function runYtDlp(
       // sequential. 8 keeps a single track fast while letting the machine
       // breathe under several users (the 2026-12-07 OOM outage).
       "-N", "8",
-      "-f", "bestaudio[ext=m4a]/bestaudio/best",
-      "-x", "--audio-format", "mp3", "--audio-quality", `${bitrate}K`,
-      "--embed-thumbnail",
-      "--convert-thumbnails", "jpg",
-      "--add-metadata",
+      ...ytDlpFormatArgs(spec),
       "--ffmpeg-location", FFMPEG_BIN,
       "-o", outTemplate,
       `https://www.youtube.com/watch?v=${videoId}`,
@@ -578,7 +683,7 @@ function runYtDlp(
 
     child.stdout?.on("data", (d: Buffer) => {
       lastDataAt = Date.now();
-      const lines = d.toString().split("\n").filter((l) => l.includes("[download]"));
+      const lines = d.toString().split("\n").filter((l) => l.includes("[download]") || l.includes("[Merger]"));
       if (lines.length) onLog(lines[lines.length - 1].trim());
     });
     child.stderr?.on("data", (d: Buffer) => {
@@ -593,28 +698,30 @@ function runYtDlp(
       if (runners().get(key) === child) runners().delete(key);
       if (isCancelled(key)) {
         clearCancelled(key);
-        cleanStrays(videoId, bitrate);
+        cleanStrays(videoId, spec);
         return reject(new Error("Cancelled"));
       }
-      const mp3 = path.join(AUDIO_CACHE_DIR, `${videoId}-${bitrate}.mp3`);
-      if (code === 0 && fs.existsSync(mp3)) {
-        resolve(mp3);
+      const outFile = code === 0 ? findMediaFile(videoId, spec) : null;
+      if (code === 0 && outFile) {
+        resolve(outFile);
       } else {
-        cleanStrays(videoId, bitrate);
+        cleanStrays(videoId, spec);
         reject(new Error(stderrTail.join(" | ").slice(0, 400) || `yt-dlp exited with code ${code}`));
       }
     });
   });
 }
 
-/** remove partial/temp leftovers from a failed or cancelled run (thumbs, .part, source audio) */
-function cleanStrays(videoId: string, bitrate: number) {
-  const prefix = `${videoId}-${bitrate}.`;
+/** remove partial/temp leftovers from a failed or cancelled run (thumbs, .part,
+ *  merge fragments, source streams) — the audio run keeps its final .mp3, a
+ *  video run keeps nothing (no complete file = retry from scratch) */
+function cleanStrays(videoId: string, spec: MediaSpec) {
+  const prefix = `${mediaCachePrefix(videoId, spec)}.`;
   try {
     for (const f of fs.readdirSync(AUDIO_CACHE_DIR)) {
-      if (f.startsWith(prefix) && !f.endsWith(".mp3")) {
-        try { fs.rmSync(path.join(AUDIO_CACHE_DIR, f), { force: true }); } catch { /* noop */ }
-      }
+      if (!f.startsWith(prefix)) continue;
+      if (spec.kind === "audio" && /\.(mp3|m4a)$/.test(f)) continue;
+      try { fs.rmSync(path.join(AUDIO_CACHE_DIR, f), { force: true }); } catch { /* noop */ }
     }
   } catch { /* noop */ }
 }
@@ -627,7 +734,8 @@ function evictCacheIfNeeded() {
   try {
     const files = fs
       .readdirSync(AUDIO_CACHE_DIR)
-      .filter((f) => f.endsWith(".mp3"))
+      // mp3 (audio) + mp4/webm/mkv (video merges) — one shared cap, oldest out
+      .filter((f) => /\.(mp3|mp4|webm|mkv|m4a)$/i.test(f))
       .map((f) => {
         const p = path.join(AUDIO_CACHE_DIR, f);
         return { p, st: fs.statSync(p) };
@@ -691,8 +799,13 @@ function inFlightMap(): Map<string, Promise<ResolvedAudio>> {
 }
 
 export function prefetchStatus(videoId: string, bitrate: number): "cached" | "running" | "idle" {
-  if (fs.existsSync(path.join(AUDIO_CACHE_DIR, `${videoId}-${bitrate}.mp3`))) return "cached";
-  if (inFlightMap().has(`${videoId}:${bitrate}`)) return "running";
+  return prefetchStatusKey(videoId, { kind: "audio", bitrate });
+}
+
+/** spec-aware prefetch status (audio keeps the classic signature above) */
+export function prefetchStatusKey(videoId: string, spec: MediaSpec): "cached" | "running" | "idle" {
+  if (findMediaFile(videoId, spec)) return "cached";
+  if (inFlightMap().has(mediaKey(videoId, spec))) return "running";
   return "idle";
 }
 
@@ -701,9 +814,22 @@ export function inFlightCount(): number {
   return inFlightMap().size;
 }
 
-async function resolveAudioInner(videoId: string, bitrate: number): Promise<ResolvedAudio> {
+async function resolveMediaInner(videoId: string, spec: MediaSpec): Promise<ResolvedAudio> {
   const logs: string[] = [];
-  const key = jobKey(videoId, bitrate);
+  const key = mediaKey(videoId, spec);
+
+  // AUDIO PASSTHROUGH: probe cache is sync + free — when the source's real
+  // audio bitrate covers the chosen one, flip to passthrough (original m4a).
+  // No cached probe (bot's very first fetch after restart) → encode path as
+  // before; every /api/info / /api/formats call warms it for the next run.
+  if (spec.kind === "audio" && !spec.passThrough) {
+    const info = cachedFormatInfo(videoId);
+    const srcKbps = Math.round(info?.bestAudio?.kbps ?? 0);
+    if (srcKbps > 0 && (info?.bestAudio?.ext ?? "") === "m4a" && spec.bitrate >= srcKbps - 16) {
+      spec = { ...spec, passThrough: true };
+      logs.push(`audio passthrough: source ${srcKbps}kbps m4a covers ${spec.bitrate} — no re-encode`);
+    }
+  }
   // a fresh resolve is a fresh user intent: drop any stale cancel flag from a
   // previous run, otherwise a cancelled track could NEVER be downloaded again
   // (the flag was only cleared inside runYtDlp, which a cancelled loop skips)
@@ -717,8 +843,8 @@ async function resolveAudioInner(videoId: string, bitrate: number): Promise<Reso
   };
 
   // 0) instant cache hit
-  const cachedFile = path.join(AUDIO_CACHE_DIR, `${videoId}-${bitrate}.mp3`);
-  if (fs.existsSync(cachedFile)) {
+  const cachedFile = findMediaFile(videoId, spec);
+  if (cachedFile) {
     logs.push("cache: hit");
     updateJob(key, { phase: "done", pct: 100 });
     return { provider: "ytdlp", localFile: cachedFile, cached: true, logs };
@@ -793,7 +919,7 @@ async function resolveAudioInner(videoId: string, bitrate: number): Promise<Reso
       if (isCancelled(key)) { userCancelled = true; break; }
       try {
         const f = await withGate(key, () =>
-          runYtDlp(videoId, bitrate, cookieSetPath(id), progress)
+          runYtDlp(videoId, spec, cookieSetPath(id), progress)
         );
         evictCacheIfNeeded();
         noteSetResult(id, true);
@@ -816,7 +942,7 @@ async function resolveAudioInner(videoId: string, bitrate: number): Promise<Reso
         // still be LIVE — SABR-safe cookie-capable clients are the second rung
         try {
           const f = await withGate(key, () =>
-            runYtDlp(videoId, bitrate, cookieSetPath(id), progress, false, true)
+            runYtDlp(videoId, spec, cookieSetPath(id), progress, false, true)
           );
           evictCacheIfNeeded();
           noteSetResult(id, true);
@@ -845,7 +971,7 @@ async function resolveAudioInner(videoId: string, bitrate: number): Promise<Reso
     //    clients, whose format pool YouTube throttles separately from the web
     if (!isCancelled(key)) {
       try {
-        const f = await withGate(key, () => runYtDlp(videoId, bitrate, null, progress, attempt >= 1));
+        const f = await withGate(key, () => runYtDlp(videoId, spec, null, progress, attempt >= 1));
         evictCacheIfNeeded();
         logs.push(attempt >= 1 ? "ytdlp-direct+alt: ok" : "ytdlp-direct: ok");
         updateJob(key, { phase: "done", pct: 100 });
@@ -860,6 +986,35 @@ async function resolveAudioInner(videoId: string, bitrate: number): Promise<Reso
           break;
         }
         logs.push(`ytdlp-direct: ${msg.slice(0, 160)}`);
+      }
+    }
+    // 3) egress flip (rounds 2-3 only): YouTube flags egress paths ASYMMETRICALLY —
+    //    the same track can bot-check through WARP while passing on the server's
+    //    own IP (and the other way around hours later). One flipped-egress
+    //    attempt carrying the sticky cookie set + android/ios clients rescues
+    //    exactly that, without disturbing the normal ladder ordering.
+    if (attempt >= 1 && orderedCookieSets().length > 0 && !isCancelled(key)) {
+      // no cookie sets → the flip would just repeat the direct+alt attempt above
+      const flipId = orderedCookieSets()[0];
+      const flipPath = flipId ? cookieSetPath(flipId) : null;
+      try {
+        const f = await withGate(key, () =>
+          runYtDlp(videoId, spec, flipPath, progress, true, false, null)
+        );
+        evictCacheIfNeeded();
+        if (flipId) {
+          noteSetResult(flipId, true);
+          saveLastGoodSet(flipId);
+        }
+        logs.push("ytdlp-egressflip+alt: ok");
+        updateJob(key, { phase: "done", pct: 100 });
+        return { provider: "ytdlp-eflip", localFile: f, logs };
+      } catch (e) {
+        const msg = (e as Error).message;
+        if (/^Cancelled$/.test(msg)) {
+          return { provider: "none", cancelled: true, kind: "cancelled", logs };
+        }
+        logs.push(`ytdlp-egressflip: ${msg.slice(0, 160)}`);
       }
     }
     if (userCancelled || videoProblem || isCancelled(key)) break;
@@ -878,8 +1033,10 @@ async function resolveAudioInner(videoId: string, bitrate: number): Promise<Reso
   return { provider: "none", kind, logs };
 }
 
-export function resolveAudio(videoId: string, bitrate: number): Promise<ResolvedAudio> {
-  const key = jobKey(videoId, bitrate);
+/** shared dedupe/load-shedding wrapper — resolveAudio and resolveVideo both
+ *  land here; one engine queue serves every kind */
+export function resolveMedia(videoId: string, spec: MediaSpec): Promise<ResolvedAudio> {
+  const key = mediaKey(videoId, spec);
   const m = inFlightMap();
   const existing = m.get(key);
   if (existing) {
@@ -901,7 +1058,7 @@ export function resolveAudio(videoId: string, bitrate: number): Promise<Resolved
       logs: [`queue: full (${waiting} waiting, cap ${queueCap()}) — refused without hanging`],
     });
   }
-  const p = resolveAudioInner(videoId, bitrate)
+  const p = resolveMediaInner(videoId, spec)
     .then((res) => {
       // circuit-breaker accounting: success heals, failure builds pressure —
       // but VIDEO problems, user cancels and BUSY refusals are not engine failures
@@ -917,4 +1074,17 @@ export function resolveAudio(videoId: string, bitrate: number): Promise<Resolved
     .finally(() => m.delete(key));
   m.set(key, p);
   return p;
+}
+
+export function resolveAudio(videoId: string, bitrate: number): Promise<ResolvedAudio> {
+  return resolveMedia(videoId, { kind: "audio", bitrate });
+}
+
+/** video resolve — same engine chain (cookie sets → direct), merge included */
+export function resolveVideo(
+  videoId: string,
+  height: number,
+  container: VideoContainer
+): Promise<ResolvedAudio> {
+  return resolveMedia(videoId, { kind: "video", height, container });
 }

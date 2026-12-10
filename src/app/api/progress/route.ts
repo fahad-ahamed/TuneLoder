@@ -6,7 +6,8 @@ export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   const key = req.nextUrl.searchParams.get("key") ?? "";
-  if (!/^[a-zA-Z0-9_-]{11}:\d{2,3}$/.test(key)) {
+  // audio keys: `id:320` · video keys: `id:v720` / `id:v2160w` (webm)
+  if (!/^[a-zA-Z0-9_-]{11}:[a-z0-9]{1,6}$/.test(key)) {
     return NextResponse.json({ phase: "idle" });
   }
   return NextResponse.json(getJob(key) ?? { phase: "idle" });

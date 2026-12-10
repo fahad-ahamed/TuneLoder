@@ -1,5 +1,50 @@
 # TuneLoder — Cleanup Log
 
+## 2026-12-10 (রাত) — থ্রটল-ওয়ার রেজিলিয়েন্স + অডিও পাসথ্রু + বড়-ফাইল UX
+
+**ব্যবহারকারীর ৩টি প্রশ্ন, মেপে উত্তর:**
+
+১. **"AWS bandwidth অনেক high, download speed slow কেন?"** — ব্যবহারকারীর দোষ না, AWS-ও slow
+না। মাপা: direct fetch **7.9 MB/s**, WARP proxy দিয়ে **2 MB/s**। YouTube datacenter IP
+(AWS) bot-check করে — cookie দিয়েও ("Sign in to confirm you're not a bot"), তাই সব রান
+consumer-গ্রেড WARP টানেল ঘুরে যায়। আরও খারাপ: চেকটা **ভিডিও-নির্দিষ্ট ও সময়-নির্দিষ্ট** —
+একই ভিডিও 17:07-এ নামল, এক ঘণ্টা পর সব player client থেকে bot-check খেলো। পুরনো probe ফেল
+হলে 45–75s ঝুলত — এটাই "get track হতে সময় লাগে"-র বড় কারণ।
+
+২. **"বড় ফাইল part হয়ে কেন আসে?"** — Telegram Bot API-র hard limit: এক upload request
+≤ 50 MB। >45MB ফাইল ffmpeg stream-copy-তে ≤45MB parts-এ ভেঙে পরপর আসে (re-encode নেই,
+quality অক্ষত); website-এ এই limit নেই।
+
+৩. **"download+encode+merge অনেক সময় নেয়"** — 10-min ট্র্যাকে মাপা: MP3 re-encode
+**15.3s** (প্রতি ভিডিও+bitrate-এ একবার, cache হয়) vs stream-copy remux **0.21s** (70×)।
+Video merge আগেই stream-copy (1–3s)। মূল খরচ WARP download; দ্বিতীয় খরচ encode।
+
+**আজকের ফিক্স:**
+- **Egress-flip retry (`ytdlp-eflip`)**: retry round 2–3-এ, নরমাল ladder ফেল করলে একটা
+  flipped-egress attempt (WARP-এর বদলে direct) + sticky cookie set + android/ios client —
+  asymmetric flagging rescue, TunnelWatch-এর মিনিট-স্কেল rotation যা দেখতে পারে না।
+  Cookie set না থাকলে flip skip (duplicate attempt এড়াতে)।
+- **Probe ladder-এ android/ios rung** (engine-এ ছিল, probe-এ ছিল না — strict/VEMO ভিডিও
+  website-এ 502 খেত অথচ engine নামাতো পারত)। ফেল এখন ~10s-এ সৎ error।
+- **অডিও পাসথ্রু**: বেছে নেওয়া bitrate ≥ source-এর আসল bitrate হলে (probe cache থেকে)
+  আসল m4a স্ট্রিম অক্ষত সার্ভ হয় — `-320s.m4a`, ফাইলনেম `… [source].m4a`, `audio/mp4`।
+  ExtractAudio postprocessor বাদ → 15s encode শেষ, "320 on 130 source" fake upscale শেষ।
+  Source-এর নিচের bitrate হলে আগের মতো MP3 encode। Cache prefix `-s` আলাদা রাখে।
+- **বট: "🌐 একবারে পুরো ফাইল" লিংক**: parts পাঠানোর পর website লিংক (`/?url=…`) — সাইট
+  লিংক auto-analyze করে, cache থেকে এক ফাইলে পুরো ডাউনলোড (size cap নেই)। Caption-এ
+  সৎ "source m4a" লেবেল।
+- **Website `/?url=` auto-open**: লিংক খুললেই analyze (browser-এ verify করা: টাইপিং ছাড়াই
+  "Track ready")।
+- `tunnel/` ops ফাইল রিফ্রেশ: tunnelwatch.py, systemd units (bgutil-pot সহ), yt-dlp
+  wrapper + root config — reproducible setup-এর জন্য।
+
+**Deploy-এর পরে verify:** services সব active, bot নতুন কোডে restart, mock tests **17/17**,
+passthrough লাইভ (`dQw4w9WgXcQ` → `-320s.m4a`, header `audio/mp4`, cache hit), video
+delivery অপরিবর্তিত (`[480p].mp4`), fresh 320 fetch **11s** (encode বাদ), `?url=` browser
+flow OK।
+
+
+
 ## 2026-12-07 (evening) — সার্ভার-ডাউন আউটেজের রুট-কজ ফিক্স + মাল্টি-ইউজার লোড-শেডিং + Broadcast/Migration feature
 
 **আউটেজ রুট-কজ (সব সমস্যার উৎস)**: বক্সে RAM মাত্র ৯০৮MB, swap নেই। ইঞ্জিনে কিউ-ক্যাপ

@@ -1,15 +1,25 @@
 import { NextRequest } from "next/server";
 import fs from "fs";
 import { Readable } from "stream";
-import { resolveAudio, AUDIO_CACHE_DIR } from "@/lib/ytd/providers";
-import { updateJob, jobKey } from "@/lib/ytd/jobs";
+import { resolveAudio, resolveVideo, AUDIO_CACHE_DIR, VIDEO_HEIGHTS, mediaKey, type VideoContainer } from "@/lib/ytd/providers";
+import { updateJob } from "@/lib/ytd/jobs";
 import { startSweeper, scheduleRemoval } from "@/lib/ytd/cleanup";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 // no maxDuration — self-hosted VPS has no execution-time limit
 
-const ALLOWED_BITRATES = [320, 256, 192, 128, 96, 64];
+function validBitrate(n: unknown): number | null {
+  const v = Number(n);
+  return Number.isFinite(v) && Number.isInteger(v) && v >= 32 && v <= 320 ? v : null;
+}
+function validHeight(n: unknown): number | null {
+  const v = Number(n);
+  return (VIDEO_HEIGHTS as readonly number[]).includes(v) ? v : null;
+}
+function validContainer(c: string | null): VideoContainer {
+  return c === "webm" ? "webm" : "mp4";
+}
 
 function safeName(s: string, fallback: string): string {
   const clean = s
@@ -27,6 +37,8 @@ function safeName(s: string, fallback: string): string {
  * The browser opens this URL directly, so the file lands in the browser's own
  * download manager UI (like any other downloader) instead of a page-held blob.
  * Same engine underneath: cookie auto-switch, retries, cache, auto-clean.
+ * `mode=video` (+ `h` height, `c` container) delivers the merged video;
+ * the classic audio params are unchanged.
  */
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
@@ -34,13 +46,22 @@ export async function GET(req: NextRequest) {
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
     return Response.json({ error: "Missing or invalid videoId" }, { status: 400 });
   }
-  const bitrate = ALLOWED_BITRATES.includes(Number(sp.get("b"))) ? Number(sp.get("b")) : 320;
+  const mode = sp.get("mode") === "video" ? "video" : "audio";
   const title = (sp.get("t") ?? "").slice(0, 200) || `YouTube ${videoId}`;
   const author = (sp.get("a") ?? "").slice(0, 200) || "Unknown";
 
   startSweeper();
 
-  const resolved = await resolveAudio(videoId, bitrate);
+  const h = validHeight(sp.get("h")) ?? 720;
+  const br = validBitrate(sp.get("b")) ?? 320;
+  const ct = validContainer(sp.get("c"));
+  const key = mode === "video"
+    ? mediaKey(videoId, { kind: "video", height: h, container: ct })
+    : mediaKey(videoId, { kind: "audio", bitrate: br });
+
+  const resolved = mode === "video"
+    ? await resolveVideo(videoId, h, ct)
+    : await resolveAudio(videoId, br);
 
   // LOAD-SHEDDING (see /api/download): honest 503 instead of a hanging stream
   if (resolved.kind === "busy") {
@@ -63,21 +84,31 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  let mp3File: string | null = null;
+  let outFile: string | null = null;
   try {
     // the engine always lands an on-disk file now (cache or yt-dlp output)
-    mp3File = resolved.localFile ?? null;
-    if (!mp3File || !fs.existsSync(mp3File)) throw new Error("no output produced");
+    outFile = resolved.localFile ?? null;
+    if (!outFile || !fs.existsSync(outFile)) throw new Error("no output produced");
 
-    const size = fs.statSync(mp3File).size;
-    const fileName = `${safeName(title, "youtube-audio")} [${bitrate}kbps].mp3`;
+    const size = fs.statSync(outFile).size;
+    const ext = (outFile.match(/\.([a-z0-9]+)$/i)?.[1] ?? (mode === "video" ? "mp4" : "mp3")).toLowerCase();
+    const fileName = mode === "video"
+      ? `${safeName(title, "youtube-video")} [${h}p].${ext}`
+      : ext === "mp3"
+        ? `${safeName(title, "youtube-audio")} [${br}kbps].mp3`
+        : `${safeName(title, "youtube-audio")} [source].${ext}`;
+    const contentType =
+      ext === "m4a" ? "audio/mp4"
+      : ext === "webm" ? (mode === "video" ? "video/webm" : "audio/webm")
+      : ext === "mkv" ? "video/x-matroska"
+      : mode === "video" ? "video/mp4" : "audio/mpeg";
 
-    const nodeStream = fs.createReadStream(mp3File);
+    const nodeStream = fs.createReadStream(outFile);
     const webStream = Readable.toWeb(nodeStream) as ReadableStream;
 
     // honesty marker: fully streamed → delivered (UI shows "Sent ✓")
     nodeStream.on("close", () => {
-      updateJob(jobKey(videoId, bitrate), { delivered: true });
+      updateJob(key, { delivered: true });
     });
 
     // cache copies are owned by the sweeper TTL; temp/converted copies go now.
@@ -85,25 +116,26 @@ export async function GET(req: NextRequest) {
     // standalone mode is .next/standalone, so the old check never matched and
     // every native download deleted its own cache copy 60s later (repeats
     // always missed the cache and paid the full download+encode again)
-    const isCacheCopy = mp3File.startsWith(AUDIO_CACHE_DIR);
+    const isCacheCopy = outFile.startsWith(AUDIO_CACHE_DIR);
     const cleanup = (ms: number) => {
-      if (!isCacheCopy) scheduleRemoval(mp3File!, ms);
+      if (!isCacheCopy) scheduleRemoval(outFile!, ms);
     };
     nodeStream.on("close", () => cleanup(60_000));
     nodeStream.on("error", () => cleanup(60_000));
 
     return new Response(webStream, {
       headers: {
-        "Content-Type": "audio/mpeg",
+        "Content-Type": contentType,
         "Content-Length": String(size),
         "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`,
         "Cache-Control": "no-store",
         "X-Provider": resolved.provider,
         "X-Cache": resolved.cached === true ? "hit" : "miss",
+        "X-Media": mode,
       },
     });
   } catch (e) {
-    if (mp3File) scheduleRemoval(mp3File, 5_000);
+    if (outFile) scheduleRemoval(outFile, 5_000);
     return Response.json(
       { error: `Conversion failed: ${(e as Error).message}`, logs: resolved.logs.slice(-6) },
       { status: 422 }
