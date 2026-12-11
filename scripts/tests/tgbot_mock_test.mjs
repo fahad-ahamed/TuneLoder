@@ -239,7 +239,7 @@ ok("fetchTrack gives up honestly after 4 busy refusals", async () => {
 });
 
 
-ok("video flow: 🎬 tap → real resolutions → vh tap → sendVideo (≤45MB)", async () => {
+ok("video flow: 🎬 tap → real resolutions → vh tap → sendDocument file (≤45MB)", async () => {
   const engineDir = fs.mkdtempSync(path.join(os.tmpdir(), "tlvid-"));
   const mp4 = path.join(engineDir, "aJOTLh0FxfE-v360.mp4");
   fs.writeFileSync(mp4, Buffer.alloc(4096, 9));
@@ -278,7 +278,7 @@ ok("video flow: 🎬 tap → real resolutions → vh tap → sendVideo (≤45MB)
     },
     tgCall: async (method) => {
       if (method === "sendMessage") return { ok: true, result: { message_id: 700 } };
-      if (method === "sendVideo") { videoSends++; return { ok: true, result: { message_id: 701 } }; }
+      if (method === "sendDocument") { videoSends++; return { ok: true, result: { message_id: 701 } }; }
       if (method === "sendAudio") { audioSends++; return { ok: true, result: { message_id: 702 } }; }
       return { ok: true, result: { message_id: 703 } };
     },
@@ -323,7 +323,7 @@ ok("manual video mode: link downloads instantly at the saved height", async () =
     },
     tgCall: async (method) => {
       if (method === "sendMessage") return { ok: true, result: { message_id: 800 } };
-      if (method === "sendVideo") { videoSends++; return { ok: true, result: { message_id: 801 } }; }
+      if (method === "sendDocument") { videoSends++; return { ok: true, result: { message_id: 801 } }; }
       return { ok: true, result: { message_id: 802 } };
     },
   };
@@ -379,7 +379,7 @@ ok("/mode panel: 🎵 Audio / 🎬 Video selection persists and drives downloads
     tgCall: async (method, params) => {
       if (method === "sendMessage") return { ok: true, result: { message_id: 900 } };
       if (method === "editMessageText") { edits.push(String(params?.text ?? "")); return { ok: true, result: { message_id: 901 } }; }
-      if (method === "sendVideo") { videoSends++; return { ok: true, result: { message_id: 902 } }; }
+      if (method === "sendDocument") { videoSends++; return { ok: true, result: { message_id: 902 } }; }
       return { ok: true, result: { message_id: 903 } };
     },
   };

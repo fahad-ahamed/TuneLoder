@@ -686,6 +686,25 @@ export function realDeps(token) {
       return go;
     },
 
+    // FILE delivery for video — videos go as DOCUMENTS (files), not streamable
+    // video messages: exact filename in the chat, tap-to-download, plays with
+    // any external player, no player-quota surprises. Same pacer as audio.
+    // (sendVideo stays available for future opt-ins but is not routed here.)
+    sendDocument: (chatId, filePath, meta) => {
+      const go = audioPace.then(async () => {
+        await sleep(AUDIO_SEND_GAP_MS);
+        const buf = fs.readFileSync(filePath);
+        const fd = new FormData();
+        fd.append("chat_id", String(chatId));
+        fd.append("document", new Blob([buf], { type: /webm$/i.test(meta.filename) ? "video/webm" : "video/mp4" }), meta.filename);
+        const caption = `${meta.title}${meta.part ? ` · ${meta.part}` : ""} · ${meta.quality} · ${BRAND}`;
+        fd.append("caption", caption.slice(0, 900));
+        return tgFetch("sendDocument", { chat_id: String(chatId) }, fd);
+      });
+      audioPace = go.then(() => {}, () => {});
+      return go;
+    },
+
     api: async (route, body) => {
       const init =
         body === undefined
@@ -1533,12 +1552,13 @@ export function createBot(deps) {
     }
   }
 
-  /** audio → sendAudio · video → sendVideo. Anything over Telegram's 50MB bot
-   *  cap is split into ≤45MB parts with ffmpeg stream-copy (no re-encode) and
-   *  sent as playable parts — audio keeps its classic part flow. */
+  /** audio → sendAudio · video → sendDocument (FILE form — exact filename,
+   *  tap-to-download; the owner's requirement). Anything over Telegram's 50MB
+   *  bot cap is split into ≤45MB parts with ffmpeg stream-copy (no re-encode)
+   *  and sent as document parts — audio keeps its classic part flow. */
   async function sendMaybeChunked(chatId, file, meta, kind = "audio") {
     const size = fs.statSync(file).size;
-    const send = kind === "video" ? deps.sendVideo : deps.sendAudio;
+    const send = kind === "video" ? deps.sendDocument : deps.sendAudio;
     if (size <= PART_LIMIT) {
       await send(chatId, file, meta);
       return 1;
