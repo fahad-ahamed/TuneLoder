@@ -4,7 +4,9 @@ After=network-online.target tuneload.service
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/cloudflared tunnel --url http://127.0.0.1:3000 --protocol http2 --no-autoupdate
+EnvironmentFile=-/etc/tuneload/tuneload.env
+WorkingDirectory=${TL_APP_DIR}
+ExecStart=/bin/bash ${TL_APP_DIR}/scripts/start-quick-tunnel.sh
 Restart=always
 RestartSec=10
 

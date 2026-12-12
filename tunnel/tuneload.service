@@ -5,8 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/ubuntu/tuneload
-ExecStart=/home/ubuntu/tuneload/scripts/start.sh
+EnvironmentFile=-/etc/tuneload/tuneload.env
+WorkingDirectory=${TL_APP_DIR}
+ExecStart=/bin/bash ${TL_APP_DIR}/scripts/start.sh
 Restart=always
 RestartSec=5
 # no RAM/CPU limits — the box is yours (raise KillSignal grace for big zips)

@@ -18,6 +18,11 @@ import assert from "node:assert";
 
 /* ---------- isolated environment (must be set BEFORE the import) ---------- */
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "tlbot-v3-"));
+const BIN_DIR = path.join(TMP, "bin");
+fs.mkdirSync(BIN_DIR, { recursive: true });
+const fakeFfprobe = path.join(BIN_DIR, "ffprobe");
+fs.writeFileSync(fakeFfprobe, "#!/bin/sh\nprintf '12.5\\n'\n", { mode: 0o755 });
+process.env.PATH = `${BIN_DIR}${path.delimiter}${process.env.PATH ?? ""}`;
 let PORT = 0;
 const tgCalls = []; // {chat_id, text, at}
 let four29Once = false; // first sendMessage for chat 777 answers 429, then ok
@@ -84,6 +89,15 @@ ok("findYouTubeLink ignores non-links", () => {
 ok("findYouTubeLink finds youtu.be", () => {
   assert.ok(tgbot.findYouTubeLink("দেখো https://youtu.be/aqz-KE-bpKQ দারুণ"));
 });
+try {
+  assert.equal(await tgbot.probeDuration("sample.mp4"), 12.5);
+  pass++;
+  console.log("  ✅ PASS: probeDuration resolves ffprobe from PATH");
+} catch (e) {
+  fail++;
+  fails.push(`probeDuration resolves ffprobe from PATH: ${e.message}`);
+  console.log(`  ❌ FAIL: probeDuration resolves ffprobe from PATH — ${e.message}`);
+}
 
 /* ---------------- 2. user registry ---------------- */
 ok("ensureUser registers a new chat", () => {

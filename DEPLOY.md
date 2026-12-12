@@ -1,82 +1,72 @@
-# TuneLoad — AWS EC2 Ubuntu ডিপ্লয় গাইড (any VPS-এও একই নিয়ম)
+# VPS deployment
 
-BasicDeploy-এর মতো 250 MB RAM lock, forced reverse proxy, HTML injection — কিছুই নেই
-আর। এই version টা plain Node.js app — যেকোনো VPS-এ full performance-এ চলে।
+The supported deployment target is a Linux VPS with systemd. The installer
+expects a Debian/Ubuntu-compatible distribution and root access.
 
-## ১. EC2 instance তৈরি
-
-- **AMI:** Ubuntu 22.04 / 24.04 LTS (64-bit x86)
-- **Instance type:** `t3.small` (2 GB RAM) বা `t3.medium` (4 GB) — 250 MB-র মতো কোনো
-  limit নেই; যত RAM অর্ডার করবেন ততটাই engine পাবে। `t2.micro`/free-tier-এও চলবে
-  (1 GB RAM — একসাথে ২-৩টা download ঠিকঠাক)।
-- **Storage:** 16–30 GB gp3 (MP3 cache রাখার জায়গা; চাইলে `.env`-এ `AUDIO_CACHE_GB`
-  দিয়ে cap বাড়ান/কমান)।
-- **Security group:** inbound খুলুন — `TCP 22` (SSH, শুধু আপনার IP), `TCP 3000`
-  (ওয়েবসাইট)। HTTPS নিলে `TCP 80` + `TCP 443`-ও।
-
-## ২. এক কমান্ডে ইনস্টল (recommended)
+## Install
 
 ```bash
-# আপনার লোকাল মেশিন থেকে কোড আপলোড করুন (zip হলে):
-scp TuneLoder-clean-fast-source.zip ubuntu@<EC2_PUBLIC_IP>:~ 
-ssh ubuntu@<EC2_PUBLIC_IP>
-
-# EC2-তে:
-cd ~ && unzip TuneLoder-clean-fast-source.zip -d tuneload && cd tuneload
+git clone https://github.com/fahad-ahamed/TuneLoder.git
+cd TuneLoder
 sudo bash scripts/setup-ubuntu.sh
 ```
 
-`setup-ubuntu.sh` যা যা করে (সব automatic):
+The installer installs Node.js, `yt-dlp`/`yt-dlp-ejs`, and `ffmpeg`, creates
+`.env` with a random admin password if it does not exist, builds the app, and
+enables the `tuneload` systemd service. Save the generated password printed by
+the installer. The app listens on port 3000 by default; open that port only if
+you intend to access the app directly.
 
-1. ffmpeg + python3-pip ইনস্টল
-2. Node.js 22 (NodeSource LTS)
-3. `yt-dlp` + `yt-dlp-ejs` (JS-challenge solver)
-4. `.env` তৈরি — র‍্যান্ডম `ADMIN_PASSWORD` জেনারেট করে দেখায় (নোট করে নিন)
-5. `npm install` + production build (standalone)
-6. **systemd service** (`tuneload.service`) — boot-এ auto-start, crash হলে auto-restart
-7. Status + পরবর্তী নির্দেশনা প্রিন্ট করে
+Before deploying, you can configure `.env` (see [.env.example](.env.example)).
+Set `PORT` if needed and choose a strong `ADMIN_PASSWORD`. For normal
+production, put the app behind a TLS reverse proxy such as Caddy or Nginx and
+restrict direct access to the app port.
 
-শেষ হলে ওয়েবসাইট: `http://<EC2_PUBLIC_IP>:3000` — অ্যাডমিন: `/admin`।
+## Temporary public preview
 
-## ৩. Telegram bot চালু
-
-1. `/admin`-এ login (setup-এ পাওয়া password) → **Telegram bot**
-2. @BotFather-এর token পেস্ট → **Connect bot**
-3. Bot আলাদা process হিসেবে চলবে, supervisor একা রেখে দিলেও crash-এ auto-restart
-   করবে — VPS reboot হলেও systemd + supervisor দুই লেভেলে সব আবার চালু করবে।
-
-## ৪. দরকারি কমান্ড
-
-| কাজ | কমান্ড |
-|---|---|
-| লাইভ লগ | `journalctl -u tuneload -f` |
-| Restart | `sudo systemctl restart tuneload` |
-| বট লগ | `tail -f data/tgbot.log` |
-| নতুন version ডিপ্লয় | কোড আপলোড → `npm run build` → `sudo systemctl restart tuneload` |
-| Engine বন্ধ/চালু | `sudo systemctl stop tuneload` / `start` |
-
-## ৫. পোর্ট 80/443-এ সরাসরি দিতে চাইলে (ঐচ্ছিক)
+For testing without a domain, the optional Cloudflare Quick Tunnel can publish
+a temporary HTTPS endpoint:
 
 ```bash
-# সহজ উপায়: .env-এ PORT=80 দিয়ে restart
-echo "PORT=80" | sudo tee -a /home/ubuntu/tuneload/.env
+sudo bash scripts/setup-tunnel.sh
+journalctl -u tuneload-tunnel -f
+```
+
+Copy the `https://…trycloudflare.com` hostname from the tunnel log. The service
+restarts automatically, but Quick Tunnel URLs are temporary and can change.
+This exposes the entire app publicly; use a strong admin password and never
+load production cookies or Telegram credentials into an untrusted preview.
+To disable the tunnel:
+
+```bash
+sudo systemctl disable --now tuneload-tunnel
+```
+
+To have the main installer set it up automatically, set
+`ENABLE_QUICK_TUNNEL=true` in `.env` before running `setup-ubuntu.sh`.
+
+## Operations
+
+```bash
+sudo systemctl status tuneload
 sudo systemctl restart tuneload
+journalctl -u tuneload -f
 ```
 
-HTTPS চাইলে Nginx/Caddy reverse proxy + Let's Encrypt (certbot) — সাধারণ VPS
-পদ্ধতি; কোনো প্ল্যাটফর্ম-নির্দিষ্ট কিছু লাগে না।
+Application data (including admin state, the bot token, cookies, and media
+cache) is stored under `data/`. Back up this directory securely; never commit
+it to source control.
 
-## ৬. YouTube datacenter-IP নোট
+## Download capacity
 
-AWS-এর IP থেকে YouTube মাঝে মাঝে "Sign in to confirm you're not a bot" বলে।
-সমাধান ৩০ সেকেন্ডের: ব্রাউজারে YouTube-এ login → cookies.txt export →
-`/admin → Cookie sets`-এ পেস্ট। Engine auto-switch বাকিটা সামলায়।
+Concurrency and queue limits are configurable in `/admin`. The application
+uses local disk for its cache and state; a single instance does not share jobs
+or cache across multiple VPS nodes. Size RAM, storage, and network capacity for
+the workload, and keep a conservative concurrency setting on small machines.
 
-## ৭. Fresh git history (ঐচ্ছিক)
+## YouTube egress troubleshooting
 
-`.gitignore` অন্তর্ভুক্ত — পুরনো কোনো history নেই। নতুন repo হিসেবে শুরু করতে:
-
-```bash
-git init && git add -A && git commit -m "TuneLoad v0.3.0 — VPS edition"
-git remote add origin <your-repo-url> && git push -u origin main
-```
+Some hosting-provider IPs may be challenged by YouTube. You can configure a
+proxy under `/admin → Engine settings`. The optional WARP egress watchdog is
+documented in [tunnel/README.md](tunnel/README.md); it is separate from the
+public HTTPS Quick Tunnel and requires WARP to be installed and configured.

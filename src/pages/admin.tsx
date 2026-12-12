@@ -1,5 +1,6 @@
 "use client";
 
+import Head from "next/head";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -143,6 +144,9 @@ export default function AdminPage() {
 
   return (
     <div className="min-h-screen flex flex-col page-bg text-foreground">
+      <Head>
+        <title>Admin — {brand}</title>
+      </Head>
       <div className="pointer-events-none fixed inset-0 overflow-hidden">
         <div className="absolute -top-40 left-1/2 -translate-x-1/2 h-[420px] w-[680px] rounded-full brand-tint blur-[120px]" />
         <div className="absolute bottom-0 right-0 h-[300px] w-[400px] rounded-full brand-tint-weak blur-[110px]" />
@@ -657,7 +661,7 @@ function AdminDashboard({ onPasswordCustom, onBrand }: { onPasswordCustom: () =>
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error ?? "Failed");
-      toast.success("Password changed — it now lives in data/admin.json (and .env where writable)");
+      toast.success("Password changed — only its scrypt hash is stored in data/admin.json");
       setNewPassword("");
       onPasswordCustom();
     } catch (e) {
@@ -1390,8 +1394,8 @@ function AdminDashboard({ onPasswordCustom, onBrand }: { onPasswordCustom: () =>
             <h2 className="text-sm font-semibold">Change password</h2>
           </div>
           <p className="mt-2 text-xs leading-relaxed text-muted-foreground/80">
-            New password is stored in <span className="font-mono text-muted-foreground">data/admin.json</span>{" "}
-            (and synced to .env when writable). Min 4 characters.
+            Only a scrypt hash is stored in <span className="font-mono text-muted-foreground">data/admin.json</span>.
+            Minimum 4 characters.
           </p>
           <div className="mt-3 space-y-2.5">
             <Input

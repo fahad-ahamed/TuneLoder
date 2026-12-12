@@ -24,7 +24,6 @@ export default function Document() {
   return (
     <Html lang="en" suppressHydrationWarning>
       <Head>
-        <title>TuneLoad — Save anything from anywhere</title>
         <meta name="description" content="Paste a YouTube or Spotify link and get clean MP3s up to 320kbps - full playlists as one ZIP. No account, no ads." />
         <meta name="keywords" content="YouTube to MP3, MP3 downloader, playlist download, 320kbps, audio converter" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -50,14 +49,8 @@ export default function Document() {
         <meta name="apple-mobile-web-app-title" content="TuneLoad" />
         <meta property="og:image" content="/icons/icon-512.png" />
         <script dangerouslySetInnerHTML={{ __html: themeInit }} />
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="" />
-        <link
-          href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap"
-          rel="stylesheet"
-        />
       </Head>
-      <body className="antialiased bg-background text-foreground" style={{ fontFamily: "var(--font-geist-sans), system-ui, sans-serif" }}>
+      <body className="antialiased bg-background text-foreground" style={{ fontFamily: "system-ui, sans-serif" }}>
         <Main />
         <NextScript />
       </body>

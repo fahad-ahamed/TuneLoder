@@ -22,13 +22,18 @@ import os
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
-CONFIG = "/home/ubuntu/tuneload/data/config.json"
-WARP_PROXY = "socks5://127.0.0.1:40000"
-YTDLP = "/usr/local/bin/yt-dlp.real"
-COOKIE = "/home/ubuntu/tuneload/data/cookies/cookies-1.txt"
-PROBE_VIDEO = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-LOG = "/var/log/tunnelwatch.log"
+APP_DIR = Path(os.environ.get("TL_APP_DIR", Path(__file__).resolve().parents[1]))
+DATA_DIR = Path(os.environ.get("TL_DATA_DIR", APP_DIR / "data"))
+CONFIG = Path(os.environ.get("TL_CONFIG_FILE", DATA_DIR / "config.json"))
+WARP_PROXY = os.environ.get("WARP_PROXY", "socks5://127.0.0.1:40000")
+YTDLP = os.environ.get("YTDLP_BIN", "yt-dlp")
+COOKIE = Path(os.environ.get("YTDLP_COOKIE_FILE", DATA_DIR / "cookies" / "cookies-1.txt"))
+PROBE_VIDEO = os.environ.get(
+    "TUNNELWATCH_PROBE_VIDEO", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+)
+LOG = os.environ.get("TUNNELWATCH_LOG", "/var/log/tunnelwatch.log")
 
 INTERVAL = 180            # probe cycle
 ROTATE_AFTER_FAILS = 3    # consecutive WARP failures before identity rotation
@@ -53,8 +58,7 @@ def log(msg: str) -> None:
 def probe(proxy_url: str) -> bool:
     """yt-dlp extraction-only probe; True = YouTube answered with formats."""
     args = [
-        "sudo", "-n", YTDLP,
-        "--cookies", COOKIE,
+        YTDLP,
         "--js-runtimes", "node",
         "--remote-components", "ejs:github",
         "--force-ipv4",
@@ -63,6 +67,8 @@ def probe(proxy_url: str) -> bool:
         "--simulate",
         "--socket-timeout", "15",
     ]
+    if COOKIE.is_file():
+        args += ["--cookies", str(COOKIE)]
     if proxy_url:
         args += ["--proxy", proxy_url]
     args.append(PROBE_VIDEO)
@@ -91,7 +97,7 @@ def set_proxy(proxy_url: str) -> bool:
         with open(CONFIG) as f:
             d = json.load(f)
         d.setdefault("settings", {})["proxyUrl"] = proxy_url
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(CONFIG), prefix=".config-")
+        fd, tmp = tempfile.mkstemp(dir=CONFIG.parent, prefix=".config-")
         with os.fdopen(fd, "w") as f:
             json.dump(d, f, indent=2)
         os.chmod(tmp, 0o600)

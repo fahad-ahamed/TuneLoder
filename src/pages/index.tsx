@@ -1,5 +1,6 @@
 "use client";
 
+import Head from "next/head";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -228,7 +229,6 @@ export default function Home() {
       setUrl(q);
       void analyze(q);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   /* client download pool: keeps the browser from hammering the server —
@@ -334,7 +334,7 @@ export default function Home() {
     if (fmt.containers?.length && !fmt.containers.includes(vcontainer)) {
       setVcontainer(fmt.containers[0] === "webm" ? "webm" : "mp4");
     }
-  }, [fmt, media]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [fmt, media]);
 
   // current download spec — the one audio/video difference everywhere below
   const spec: MediaSpec = useMemo(
@@ -388,7 +388,6 @@ export default function Home() {
         .catch(() => {});
     }, 600);
     return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [info, selected, bitrate, plDelivery]);
 
   const stopZipPoll = () => {
@@ -1102,7 +1101,7 @@ export default function Home() {
         el.style.setProperty("--brand-acc2", b.acc2);
         el.style.setProperty("--brand-bg-dark", b.bgDark);
         el.style.setProperty("--brand-bg-light", b.bgLight);
-        if (b.name) document.title = `${b.name} — Save anything from anywhere`;
+        if (b.name) document.title = `${b.name} — Audio & Video Downloader`;
       })
       .catch(() => {});
   }, []);
@@ -1111,6 +1110,9 @@ export default function Home() {
 
   return (
     <div className="min-h-screen flex flex-col page-bg text-foreground">
+      <Head>
+        <title>{brand} — Audio &amp; Video Downloader</title>
+      </Head>
       {/* ambient glow */}
       <div className="pointer-events-none fixed inset-0 overflow-hidden">
         <div className="absolute -top-40 left-1/2 -translate-x-1/2 h-[420px] w-[680px] rounded-full brand-tint blur-[120px]" />
@@ -1359,7 +1361,6 @@ export default function Home() {
         {urlVideoId && !info && (
           <section className="mx-auto max-w-3xl">
             <div className="rounded-2xl border border-border bg-card/60 p-3 flex items-center gap-3">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
                 src={`https://i.ytimg.com/vi/${urlVideoId}/hqdefault.jpg`}
                 alt=""

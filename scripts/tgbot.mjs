@@ -191,7 +191,10 @@ export function _test_broadcastTick(token) {
 const TG_BASE = (process.env.TG_API_BASE || "https://api.telegram.org").replace(/\/$/, "");
 const API_BASE = process.env.TUNELOAD_API_BASE || `http://127.0.0.1:${process.env.PORT || 3000}`;
 const FFMPEG_BIN = process.env.FFMPEG_BIN || "ffmpeg";
-const FFPROBE_BIN = process.env.FFPROBE_BIN || path.join(path.dirname(FFMPEG_BIN), "ffprobe");
+const FFPROBE_BIN =
+  process.env.FFPROBE_BIN ||
+  (path.dirname(FFMPEG_BIN) === "." ? "ffprobe" : path.join(path.dirname(FFMPEG_BIN), "ffprobe"));
+const WARP_PROXY = process.env.WARP_PROXY || "socks5://127.0.0.1:40000";
 export const PART_LIMIT = (Number(process.env.TG_PART_LIMIT_MB) || 45) * 1024 * 1024; // per-part cap (Telegram allows 50MB)
 const MAX_PARTS = 40; // ≈1.8GB — beyond any realistic audio
 const QUALITIES = [320, 256, 192, 128];
@@ -463,6 +466,10 @@ async function tunnelUrl(svc) {
   return all.length ? all[all.length - 1] : "";
 }
 
+async function currentTunnelUrl() {
+  return (await tunnelUrl("tuneload-tunnel")) || (await tunnelUrl("tunnel-http"));
+}
+
 async function ipStatusText() {
   const lines = [];
   let proxyUrl = "";
@@ -480,7 +487,7 @@ async function ipStatusText() {
   );
 
   const [wip, dip] = await Promise.all([
-    execNow("curl", ["-s", "--max-time", "10", "--socks5-hostname", "127.0.0.1:40000", "https://api.ipify.org"]),
+    execNow("curl", ["-s", "--max-time", "10", "--proxy", WARP_PROXY, "https://api.ipify.org"]),
     execNow("curl", ["-s", "--max-time", "10", "https://api.ipify.org"]),
   ]);
   lines.push(!wip.err && wip.out ? `🌐 WARP exit IP: ${wip.out}` : "🌐 WARP exit IP: probe ফেল");
@@ -492,11 +499,13 @@ async function ipStatusText() {
     if (tw.out) lines.push(`👁 TunnelWatch (সর্বশেষ):\n${tw.out.split("\n").map((l) => `  ${l}`).join("\n")}`);
   } catch { /* unreadable — skip */ }
 
-  const [tWeb, stWeb, stTW] = await Promise.all([
-    tunnelUrl("tunnel-http"),
+  const [tWeb, stNew, stLegacy, stTW] = await Promise.all([
+    currentTunnelUrl(),
+    execNow("systemctl", ["is-active", "tuneload-tunnel"]),
     execNow("systemctl", ["is-active", "tunnel-http"]),
     execNow("systemctl", ["is-active", "tunnelwatch"]),
   ]);
+  const stWeb = stNew.out === "active" ? stNew : stLegacy;
   const dot = (r) => (r.out === "active" ? "✅ active" : `❌ ${r.out || "?"}`);
   if (tWeb) lines.push(`🔗 ${BRAND} web: ${tWeb}`);
   lines.push(`🚇 Tunnels: ${BRAND} ${dot(stWeb)} · TunnelWatch ${dot(stTW)}`);
@@ -1583,7 +1592,7 @@ export function createBot(deps) {
       // prefetched (?url= opens + analyzes it automatically, download lands
       // on the cache). Best effort: quick tunnels can change URL on restart.
       try {
-        const tunnel = await tunnelUrl("tunnel-http");
+        const tunnel = await currentTunnelUrl();
         if (tunnel && meta.videoId) {
           const link = `${tunnel}/?url=${encodeURIComponent(`https://youtu.be/${meta.videoId}`)}`;
           await deps.tgCall("sendMessage", {
@@ -2138,7 +2147,7 @@ export function createBot(deps) {
     // cloudflared/tunnelwatch restarts, so a saved old link "doesn't work" —
     // users need a command that always returns the live one.
     if (/^\/link/.test(text)) {
-      const url = await tunnelUrl("tunnel-http").catch(() => null);
+      const url = await currentTunnelUrl().catch(() => null);
       return send(
         chatId,
         url

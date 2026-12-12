@@ -6,7 +6,8 @@
 #
 # Installs: Node.js 22, yt-dlp (+ EJS challenge solver), ffmpeg; then builds
 # TuneLoad and registers a systemd service (tuneload.service) that starts on
-# boot and auto-restarts on crash. Idempotent — safe to run repeatedly.
+# boot and auto-restarts on crash. Set ENABLE_QUICK_TUNNEL=true in .env to also
+# install and start a public Cloudflare Quick Tunnel. Idempotent.
 # ============================================================================
 set -euo pipefail
 
@@ -38,14 +39,16 @@ if [ ! -f .env ]; then
   # random admin password unless ADMIN_PASSWORD already set in the environment
   PASS="${ADMIN_PASSWORD:-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
   sed -i "s|^ADMIN_PASSWORD=.*|ADMIN_PASSWORD=${PASS}|" .env
+  chmod 600 .env
   echo "    .env created — ADMIN_PASSWORD: ${PASS}"
   echo "    (write it down / change it later in /admin)"
 else
   echo "    .env already present — keeping it"
 fi
+chmod 600 .env
 
 echo "==> [5/7] Install dependencies + production build"
-npm install --no-audit --no-fund
+npm ci --no-audit --no-fund
 npm run build
 
 echo "==> [6/7] systemd service (tuneload.service — starts on boot, auto-restart)"
@@ -78,6 +81,11 @@ systemctl restart tuneload.service
 sleep 3
 systemctl --no-pager --lines=5 status tuneload.service || true
 
+if grep -Eq '^ENABLE_QUICK_TUNNEL=(true|1)$' .env; then
+  echo "==> Optional Cloudflare Quick Tunnel enabled"
+  bash scripts/setup-tunnel.sh
+fi
+
 PORT=$(grep -E '^PORT=' .env 2>/dev/null | cut -d= -f2 || true)
 PORT=${PORT:-3000}
 
@@ -85,6 +93,9 @@ echo "==> [7/7] Done!"
 echo "    Web UI   : http://<your-server-ip>:${PORT}   (admin panel: /admin)"
 echo "    Logs     : journalctl -u tuneload -f"
 echo "    Restart  : systemctl restart tuneload"
+if grep -Eq '^ENABLE_QUICK_TUNNEL=(true|1)$' .env; then
+  echo "    Tunnel   : journalctl -u tuneload-tunnel -f  (copy the trycloudflare.com URL)"
+fi
 echo ""
-echo "    Security group / firewall: open TCP ${PORT} (and 443 if you add HTTPS)."
+echo "    Direct access: open TCP ${PORT}; a Quick Tunnel needs no inbound port."
 echo "    Telegram bot: /admin → Telegram bot → paste @BotFather token → Connect."

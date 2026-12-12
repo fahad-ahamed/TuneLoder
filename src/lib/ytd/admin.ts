@@ -88,28 +88,13 @@ export function hasCustomPassword(): boolean {
   return !!readAdminFile().hash;
 }
 
-/** Set a new password (persists to data/admin.json and, best-effort, .env). */
+/** Set a new password; only the scrypt hash is persisted. */
 export function setAdminPassword(password: string): { ok: boolean; error?: string } {
   if (typeof password !== "string" || password.length < 4) {
     return { ok: false, error: "Password must be at least 4 characters" };
   }
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(ADMIN_FILE, JSON.stringify({ hash: hashPassword(password) }, null, 2), { mode: 0o600 });
-  // keep .env in sync when writable (non-fatal on read-only hosts)
-  try {
-    const envPath = path.join(ROOT, ".env");
-    let env = "";
-    try {
-      env = fs.readFileSync(envPath, "utf8");
-    } catch {
-      env = "";
-    }
-    const line = `ADMIN_PASSWORD=${password}`;
-    if (/^ADMIN_PASSWORD=.*$/m.test(env)) env = env.replace(/^ADMIN_PASSWORD=.*$/m, line);
-    else env = `${env.trim()}\n${line}\n`;
-    // 0600 — this file holds the admin password in plaintext
-    fs.writeFileSync(envPath, env, { mode: 0o600 });
-  } catch { /* noop */ }
   return { ok: true };
 }
 

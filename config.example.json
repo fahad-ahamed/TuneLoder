@@ -3,7 +3,7 @@
     "maxConcurrency": 2,
     "botParallel": 2,
     "queueCap": 8,
-    "proxyUrl": "socks5://127.0.0.1:40000",
+    "proxyUrl": "",
     "runGapMs": 250,
     "autoPrefetchPlaylist": true,
     "delivery": "blob",
