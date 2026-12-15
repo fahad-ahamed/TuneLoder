@@ -1,0 +1,8 @@
+node_modules/
+.next/
+data/
+.env
+*.log
+deploy.log*
+tsconfig.tsbuildinfo
+tunnel.log*
